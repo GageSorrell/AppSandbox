@@ -18,6 +18,10 @@
  * handed to the control thread through `post`, which performs it (the toggle becomes a guest
  * selector request to the host; Exit restores every window before the helper exits). The icon
  * is re-added when Explorer restarts and retried until the taskbar exists.
+ *
+ * The icon shows the logo chosen in the host's AppSandbox settings (ASB_RW_LOGO_*, from the
+ * host's LOGO_STYLE): MONOCHROME picks the glyph that contrasts with the guest taskbar's
+ * light/dark theme and follows theme changes; every logo is redrawn for the taskbar's DPI.
  */
 #ifndef REMOTE_WINDOWS_TRAY_H
 #define REMOTE_WINDOWS_TRAY_H
@@ -39,19 +43,24 @@ typedef struct AsbRwGuestTray AsbRwGuestTray;
 typedef struct AsbRwGuestTrayConfig {
     void *ctx;
     void (*post)(void *ctx, uint32_t action, uint64_t id, int select);   /* tray thread */
-    HICON icon;                     /* NULL: the executable's first icon */
+    HICON icon;                     /* NULL: the executable's icon for `logo` (fixed otherwise) */
     int theme;                      /* ASB_RW_THEME_* (tests) */
+    uint32_t logo;                  /* ASB_RW_LOGO_* shown until asb_rw_guest_tray_set_logo */
 } AsbRwGuestTrayConfig;
 
 AsbRwGuestTray *asb_rw_guest_tray_start(const AsbRwGuestTrayConfig *config);
 /* Any thread: copies the model (hwnds[i] = the row's window, for its icon; may be NULL). */
 void asb_rw_guest_tray_publish(AsbRwGuestTray *t, const AsbRwFlyoutModel *m, const uint64_t *hwnds);
+/* Any thread: shows the logo (ASB_RW_LOGO_*; others are ignored) as the tray icon. */
+void asb_rw_guest_tray_set_logo(AsbRwGuestTray *t, uint32_t style);
 void asb_rw_guest_tray_stop(AsbRwGuestTray *t);
 
 /* Tests: the tray window and flyout (tray thread objects; read-only use). */
 HWND asb_rw_guest_tray_window(AsbRwGuestTray *t);
 AsbRwFlyout *asb_rw_guest_tray_flyout(AsbRwGuestTray *t);
 uint32_t asb_rw_guest_tray_adds(AsbRwGuestTray *t);
+/* Tests: the icon resource (ASB_RW_TRAY_ICON_*) the tray icon was last loaded from (0 = none). */
+UINT asb_rw_guest_tray_icon_resource(AsbRwGuestTray *t);
 
 #ifdef __cplusplus
 }

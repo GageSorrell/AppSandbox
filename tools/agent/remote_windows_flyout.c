@@ -263,6 +263,14 @@ void asb_rw_tray_remove(AsbRwTrayIcon *t)
     t->added = 0;
 }
 
+BOOL asb_rw_tray_update(AsbRwTrayIcon *t)
+{
+    NOTIFYICONDATAW nid;
+    if (!t->added) return FALSE;
+    tray_data(t, &nid);
+    return Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
 BOOL asb_rw_tray_message(AsbRwTrayIcon *t, UINT msg)
 {
     if (!t->taskbar_created || msg != t->taskbar_created) return FALSE;

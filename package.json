@@ -1,0 +1,29 @@
+{
+  "name": "appsandbox-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A virtual machine app for Windows and macOS that's focused on performance and ease of use.",
+  "workspaces": [
+    "./Script/*"
+  ],
+  "scripts": {
+    "build": "tsc -p ./Script/Build/tsconfig.json && node ./Script/Build/Distribution/index.js",
+    "build-all": "tsc -p ./Script/Build/tsconfig.json && node ./Script/Build/Distribution/index.js --all",
+    "update-installation": "tsc -p ./Script/UpdateInstallation/tsconfig.json && node ./Script/UpdateInstallation/Distribution/index.js",
+    "update": "npm run update-installation"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GageSorrell/AppSandbox.git"
+  },
+  "type": "module",
+  "bugs": {
+    "url": "https://github.com/GageSorrell/AppSandbox/issues"
+  },
+  "homepage": "https://github.com/GageSorrell/AppSandbox#readme",
+  "devDependencies": {
+    "@sorrell/tsconfig": "^2.1.0",
+    "eslint": "^10.17.0",
+    "typescript": "^7.0.2"
+  }
+}

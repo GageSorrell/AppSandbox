@@ -78,6 +78,7 @@ enum : UINT {
     WM_RW_STOP,
     WM_RW_INPUT_CHANGED,                /* eh6.7: the VM's input arbitration changed */
     WM_RW_CORNERS,                      /* wParam ASB_RW_CORNERS_* */
+    WM_RW_LOGO,                         /* wParam ASB_RW_LOGO_* */
 };
 
 const UINT_PTR kTickTimer = 1;
@@ -1627,6 +1628,7 @@ LRESULT CALLBACK manager_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         ops.inventory_icon = op_inventory_icon;
         ops.drag_capture = op_drag_capture;   /* eh6.9 */
         ops.file_caps = m->drag_ok ? (ASB_RW_CAP_FILES_TO_GUEST | ASB_RW_CAP_FILES_FROM_GUEST) : 0;
+        ops.logo_style = m->config.logo_style;
         if (m->config.input.claim) {
             ops.input_claim = op_input_claim;
             ops.input_send = op_input_send;
@@ -1677,6 +1679,10 @@ LRESULT CALLBACK manager_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_RW_INPUT_CHANGED:
         InterlockedExchange(&m->input_dirty, 0);
         input_sync(m);
+        return 0;
+    case WM_RW_LOGO:
+        m->config.logo_style = (uint32_t)wp;   /* the next session starts with it too */
+        if (m->session) asb_rw_session_set_logo(m->session, (uint32_t)wp);
         return 0;
     case WM_TIMER:
         if (wp == kTickTimer) on_tick(m);
@@ -1851,6 +1857,11 @@ extern "C" HICON asb_rw_manager_icon(AsbRwManager *m, uint64_t id)
 extern "C" void asb_rw_manager_input_changed(AsbRwManager *m)
 {
     if (m && m->hwnd && !InterlockedExchange(&m->input_dirty, 1)) PostMessageW(m->hwnd, WM_RW_INPUT_CHANGED, 0, 0);
+}
+
+extern "C" void asb_rw_manager_set_logo(AsbRwManager *m, uint32_t style)
+{
+    if (m && m->hwnd && style <= ASB_RW_LOGO_MONOCHROME) PostMessageW(m->hwnd, WM_RW_LOGO, (WPARAM)style, 0);
 }
 
 extern "C" uint32_t asb_rw_manager_restore_all(AsbRwManager *m)

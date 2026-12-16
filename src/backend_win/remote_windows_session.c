@@ -286,6 +286,7 @@ static void handle_hello(AsbRwSession *s, const AsbRwHello *remote)
          missing);
     if (usable) send_tx(s, ASB_RW_INVENTORY_REQUEST);
     if (usable && s->ops.corner_style) asb_rw_session_set_corners(s, s->ops.corner_style);
+    if (usable) asb_rw_session_set_logo(s, s->ops.logo_style);
     changed(s);
 }
 
@@ -604,6 +605,15 @@ void asb_rw_session_set_corners(AsbRwSession *s, uint32_t style)
     if (s->phase == ASB_RW_SESSION_HELLO || !(s->negotiated.capabilities & ASB_RW_CAP_CORNERS)) return;
     s->tx.corners.style = style;
     send_tx(s, ASB_RW_CORNER_STYLE);
+}
+
+void asb_rw_session_set_logo(AsbRwSession *s, uint32_t style)
+{
+    if (style > ASB_RW_LOGO_MONOCHROME) return;
+    s->ops.logo_style = style;
+    if (s->phase == ASB_RW_SESSION_HELLO || !(s->negotiated.capabilities & ASB_RW_CAP_LOGO)) return;
+    s->tx.logo.style = style;
+    send_tx(s, ASB_RW_LOGO_STYLE);
 }
 
 void asb_rw_session_destroy(AsbRwSession *s)

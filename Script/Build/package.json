@@ -1,0 +1,18 @@
+{
+  "name": "@appsandbox/build",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Build AppSandbox (the host app and what it ships with), or all of AppSandbox.sln, drivers included.",
+  "scripts": {
+    "build": "tsc -p ./tsconfig.json",
+    "start": "node ./Distribution/index.js"
+  },
+  "keywords": [],
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12"
+  }
+}

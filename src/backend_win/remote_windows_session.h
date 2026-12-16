@@ -115,10 +115,10 @@ extern "C" {
 /* Capabilities this host offers, and the subset proxies need from the guest. */
 #define ASB_RW_HOST_CAPS (ASB_RW_CAP_INVENTORY | ASB_RW_CAP_SELECTION | ASB_RW_CAP_PRIVATE_DISPLAY | \
                           ASB_RW_CAP_FRAMES_CPU | ASB_RW_CAP_FRAMES_GPU | ASB_RW_CAP_POPUPS | ASB_RW_CAP_GEOMETRY | \
-                          ASB_RW_CAP_ACTIVATION | ASB_RW_CAP_GUEST_SELECTOR | ASB_RW_CAP_CORNERS)
+                          ASB_RW_CAP_ACTIVATION | ASB_RW_CAP_GUEST_SELECTOR | ASB_RW_CAP_CORNERS | ASB_RW_CAP_LOGO)
 #define ASB_RW_PROXY_REQUIRED (ASB_RW_CAP_INVENTORY | ASB_RW_CAP_SELECTION | ASB_RW_CAP_PRIVATE_DISPLAY | \
                                ASB_RW_CAP_FRAMES_CPU | ASB_RW_CAP_POPUPS | ASB_RW_CAP_GEOMETRY)
-#define ASB_RW_HOST_VERSION ((1u << 16) | (4u << 8) | 0u)   /* 1.4.0: corner style */
+#define ASB_RW_HOST_VERSION ((1u << 16) | (5u << 8) | 0u)   /* 1.5.0: logo style */
 
 /* Initial facts for a new proxy (from the inventory entry). */
 typedef struct AsbRwProxyInit {
@@ -163,6 +163,9 @@ typedef struct AsbRwSessionOps {
     /* Corner style for the guest's shared framed windows (ASB_RW_CORNERS_*), sent after HELLO when
        the guest supports ASB_RW_CAP_CORNERS; asb_rw_session_set_corners changes it later. */
     uint32_t corner_style;
+    /* Logo for the guest tray icon (ASB_RW_LOGO_*), always sent after HELLO when the guest supports
+       ASB_RW_CAP_LOGO (the guest may remember another one); asb_rw_session_set_logo changes it. */
+    uint32_t logo_style;
 } AsbRwSessionOps;
 
 typedef struct AsbRwHostOwnedMove {
@@ -323,6 +326,9 @@ uint32_t asb_rw_session_restore_all(AsbRwSession *s);
 /* Corner style for the guest's shared framed windows (ASB_RW_CORNERS_*). Sent now when the guest
    supports it; otherwise remembered for the next HELLO. Older guests keep their own corners. */
 void asb_rw_session_set_corners(AsbRwSession *s, uint32_t style);
+/* Logo for the guest tray icon (ASB_RW_LOGO_*). Sent now when the guest supports it; otherwise
+   remembered for the next HELLO. Older guests keep the default logo. */
+void asb_rw_session_set_logo(AsbRwSession *s, uint32_t style);
 
 /* Native proxy events. */
 void asb_rw_session_resize(AsbRwSession *s, uint64_t id, uint32_t show, int32_t width, int32_t height);

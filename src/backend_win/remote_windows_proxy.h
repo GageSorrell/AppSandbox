@@ -108,6 +108,9 @@ typedef struct AsbRwManagerConfig {
        windows the same preference (ASB_RW_CAP_CORNERS), so the captured frame and the host window
        agree. LEAVE (0) changes neither side. Popups are never changed. */
     uint32_t corner_style;
+    /* Logo (ASB_RW_LOGO_*) the guest helper shows as its tray icon (ASB_RW_CAP_LOGO): the logo
+       chosen in the host's settings. asb_rw_manager_set_logo changes it. */
+    uint32_t logo_style;
 } AsbRwManagerConfig;
 
 /* Window properties of every proxy surface window (eh6.9): the owning manager's drag cookie and
@@ -179,6 +182,9 @@ void asb_rw_manager_input_changed(AsbRwManager *m);
 /* Changes the corner style (ASB_RW_CORNERS_*) of existing and future proxies and of the guest's
    shared windows (any thread; posts to the manager). */
 void asb_rw_manager_set_corners(AsbRwManager *m, uint32_t style);
+/* Changes the logo (ASB_RW_LOGO_*) of the guest helper's tray icon, now and for later
+   connections (any thread; posts to the manager). */
+void asb_rw_manager_set_logo(AsbRwManager *m, uint32_t style);
 
 #ifdef __cplusplus
 }

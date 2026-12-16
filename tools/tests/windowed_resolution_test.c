@@ -44,6 +44,13 @@ static void idd_log(VmDisplayIdd *d, const wchar_t *format, ...)
 #define VIEWER ((HWND)1)
 #define RENDER ((HWND)2)
 UINT viewer_chrome_height_px(const ViewerChrome *chrome) { return chrome ? (UINT)MulDiv(VIEWER_CHROME_HEIGHT_DIP,(int)dpi,96) : 0; }
+BOOL viewer_chrome_adjust_window_rect(const ViewerChrome *chrome, RECT *rect, DWORD style, DWORD exstyle, UINT window_dpi)
+{
+    LONG top=rect->top;
+    if (!AdjustWindowRectExForDpi(rect,style,FALSE,exstyle,window_dpi)) return FALSE;
+    if (chrome && (style & WS_CAPTION)==WS_CAPTION) rect->top=top;
+    return TRUE;
+}
 static BOOL test_GetClientRect(HWND hwnd, RECT *out)
 {
     *out=test_client_rect;
@@ -63,9 +70,9 @@ static BOOL test_SetWindowPos(HWND hwnd, HWND after, int x, int y, int width, in
     (void)hwnd; (void)after; (void)x; (void)y;
     CHECK(flags==(SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE));
     CHECK(AdjustWindowRectExForDpi(&frame,WS_OVERLAPPEDWINDOW,FALSE,0,dpi));
-    /* Native caption and nonclient frame plus the client toolbar. */
+    /* Custom title bar: side and bottom resize borders only, title bar in the client area. */
     test_client_rect.right=width-(frame.right-frame.left);
-    test_client_rect.bottom=height-(frame.bottom-frame.top)-MulDiv(VIEWER_CHROME_HEIGHT_DIP,(int)dpi,96);
+    test_client_rect.bottom=height-frame.bottom-MulDiv(VIEWER_CHROME_HEIGHT_DIP,(int)dpi,96);
     ++sizes;
     return TRUE;
 }

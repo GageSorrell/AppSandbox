@@ -8,6 +8,10 @@
 *.pvk
 tools/vdd/certs/
 
+# Compiled Node scripts in Script\
+Script/*/Distribution/
+*.tsbuildinfo
+
 # Claude
 .claude/
 
@@ -297,7 +301,7 @@ FakesAssemblies/
 
 # Node.js Tools for Visual Studio
 .ntvs_analysis.dat
-node_modules/
+node_modules
 
 # Visual Studio 6 build log
 *.plg

@@ -11,7 +11,9 @@
 
 /* Guest tray icon + selection flyout of the Remote Windows helper (AppSandbox-eh6.8). */
 #include "remote_windows_tray.h"
+#include "remote_windows_tray_icons.h"
 #include "remote_windows_control_win32.h"
+#include <commctrl.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -19,6 +21,7 @@
 #define WM_TRAY_ICON   (WM_APP + 1)
 #define WM_TRAY_MODEL  (WM_APP + 2)
 #define WM_TRAY_STOP   (WM_APP + 3)
+#define WM_TRAY_LOGO   (WM_APP + 4)
 #define TIMER_CLICK    1
 #define TIMER_ADD      2
 #define CMD_RESTORE    1
@@ -40,7 +43,61 @@ struct AsbRwGuestTray {
     uint64_t *pending_hwnds, *hwnds;
     volatile LONG dirty;
     IconCache icons[ASB_RW_FLYOUT_MAX_ITEMS];
+    volatile LONG logo;                  /* ASB_RW_LOGO_* (any thread writes; tray thread reads) */
+    HICON logo_icon;                     /* tray thread: the loaded logo (NULL: cfg.icon or a shared icon) */
+    volatile LONG logo_resource;         /* ASB_RW_TRAY_ICON_* chosen last (0 = none yet) */
+    UINT logo_dpi;
 };
+
+/* ---- tray icon logo ---- */
+
+/* The icon resource for a logo; MONOCHROME contrasts with the taskbar (as on the host). */
+static UINT logo_resource(uint32_t style)
+{
+    if (style == ASB_RW_LOGO_FLUENT) return ASB_RW_TRAY_ICON_FLUENT;
+    if (style == ASB_RW_LOGO_MONOCHROME) {
+        DWORD light = 1, size = sizeof(light);
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                         L"SystemUsesLightTheme", RRF_RT_REG_DWORD, NULL, &light, &size) != ERROR_SUCCESS)
+            light = 1;
+        return light ? ASB_RW_TRAY_ICON_MONO_DARK : ASB_RW_TRAY_ICON_MONO_LIGHT;
+    }
+    return ASB_RW_TRAY_ICON_DEFAULT;
+}
+
+/* Loads the logo's icon at the taskbar's small-icon size and shows it, when the logo, the theme
+   (MONOCHROME) or the DPI changed. Tray thread. */
+static void refresh_logo(AsbRwGuestTray *t)
+{
+    if (t->cfg.icon) return;   /* the caller fixed the icon */
+    HWND taskbar = FindWindowW(L"Shell_TrayWnd", NULL);
+    UINT dpi = GetDpiForWindow(taskbar ? taskbar : t->hwnd);
+    if (!dpi) dpi = USER_DEFAULT_SCREEN_DPI;
+    UINT resource = logo_resource((uint32_t)InterlockedCompareExchange(&t->logo, 0, 0));
+    if (t->logo_icon && (UINT)t->logo_resource == resource && t->logo_dpi == dpi) return;
+
+    HINSTANCE inst = GetModuleHandleW(NULL);
+    int cx = GetSystemMetricsForDpi(SM_CXSMICON, dpi), cy = GetSystemMetricsForDpi(SM_CYSMICON, dpi);
+    HICON icon = NULL;
+    InterlockedExchange(&t->logo_resource, (LONG)resource);
+    if (FAILED(LoadIconWithScaleDown(inst, MAKEINTRESOURCEW(resource), cx, cy, &icon)) || !icon) {
+        /* An executable without the logo resources: its default logo, else the system icon. */
+        icon = NULL;
+        if (resource == ASB_RW_TRAY_ICON_DEFAULT ||
+            FAILED(LoadIconWithScaleDown(inst, MAKEINTRESOURCEW(ASB_RW_TRAY_ICON_DEFAULT), cx, cy, &icon)))
+            icon = NULL;
+    }
+    if (!icon) {
+        if (!t->tray.icon) t->tray.icon = LoadIconW(NULL, IDI_APPLICATION);   /* shared: never destroyed */
+        return;
+    }
+    HICON old = t->logo_icon;
+    t->logo_icon = icon;
+    t->tray.icon = icon;
+    t->logo_dpi = dpi;
+    asb_rw_tray_update(&t->tray);
+    if (old) DestroyIcon(old);
+}
 
 static IconCache *icon_slot(AsbRwGuestTray *t, uint64_t hwnd)
 {
@@ -132,8 +189,18 @@ static LRESULT CALLBACK tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     AsbRwGuestTray *t = (AsbRwGuestTray *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     if (!t) return DefWindowProcW(hwnd, msg, wp, lp);
-    if (asb_rw_tray_message(&t->tray, msg)) return 0;   /* Explorer restarted */
+    if (asb_rw_tray_message(&t->tray, msg)) { refresh_logo(t); return 0; }   /* Explorer restarted (maybe for a DPI change) */
     switch (msg) {
+    case WM_TRAY_LOGO:
+        refresh_logo(t);
+        return 0;
+    case WM_SETTINGCHANGE:    /* ImmersiveColorSet: light/dark taskbar (MONOCHROME); no-op when unchanged */
+    case WM_DISPLAYCHANGE:
+        refresh_logo(t);
+        break;
+    case WM_DPICHANGED:       /* the hidden window keeps its size */
+        refresh_logo(t);
+        return 0;
     case WM_TRAY_ICON: {
         uint64_t now = GetTickCount64();
         switch (asb_rw_tray_event(&t->clicks, (UINT)lp, now, GetDoubleClickTime())) {
@@ -149,7 +216,10 @@ static LRESULT CALLBACK tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             KillTimer(hwnd, TIMER_CLICK);
             if (asb_rw_tray_timer(&t->clicks, GetTickCount64()) == ASB_RW_TRAY_OPEN) open_flyout(t);
         } else if (wp == TIMER_ADD) {
-            if (t->tray.added || asb_rw_tray_add(&t->tray)) KillTimer(hwnd, TIMER_ADD);
+            if (t->tray.added || asb_rw_tray_add(&t->tray)) {
+                KillTimer(hwnd, TIMER_ADD);
+                refresh_logo(t);   /* the taskbar now exists: its DPI */
+            }
         }
         return 0;
     case WM_TRAY_MODEL:
@@ -194,8 +264,8 @@ static DWORD WINAPI tray_thread(LPVOID arg)
         t->tray.hwnd = t->hwnd;
         t->tray.id = 1;
         t->tray.callback = WM_TRAY_ICON;
-        t->tray.icon = t->cfg.icon ? t->cfg.icon : LoadIconW(inst, MAKEINTRESOURCEW(1));
-        if (!t->tray.icon) t->tray.icon = LoadIconW(NULL, IDI_APPLICATION);
+        t->tray.icon = t->cfg.icon;
+        refresh_logo(t);
         wcscpy_s(t->tray.tip, ARRAYSIZE(t->tray.tip), L"App Sandbox: show windows on the host");
         if (!asb_rw_tray_add(&t->tray)) SetTimer(t->hwnd, TIMER_ADD, 2000, NULL);   /* taskbar not up yet */
     }
@@ -208,6 +278,8 @@ static DWORD WINAPI tray_thread(LPVOID arg)
     asb_rw_flyout_destroy(t->flyout);
     t->flyout = NULL;
     for (uint32_t i = 0; i < ASB_RW_FLYOUT_MAX_ITEMS; ++i) if (t->icons[i].icon) DestroyIcon(t->icons[i].icon);
+    if (t->logo_icon) DestroyIcon(t->logo_icon);   /* the tray icon was removed with the window */
+    t->logo_icon = NULL;
     return 0;
 }
 
@@ -216,6 +288,7 @@ AsbRwGuestTray *asb_rw_guest_tray_start(const AsbRwGuestTrayConfig *config)
     AsbRwGuestTray *t = (AsbRwGuestTray *)calloc(1, sizeof(*t));
     if (!t) return NULL;
     t->cfg = *config;
+    t->logo = config->logo <= ASB_RW_LOGO_MONOCHROME ? (LONG)config->logo : (LONG)ASB_RW_LOGO_DEFAULT;
     InitializeCriticalSection(&t->lock);
     t->pending = (AsbRwFlyoutModel *)calloc(1, sizeof(*t->pending));
     t->model = (AsbRwFlyoutModel *)calloc(1, sizeof(*t->model));
@@ -244,6 +317,12 @@ void asb_rw_guest_tray_publish(AsbRwGuestTray *t, const AsbRwFlyoutModel *m, con
     if (!InterlockedExchange(&t->dirty, 1)) PostMessageW(t->hwnd, WM_TRAY_MODEL, 0, 0);
 }
 
+void asb_rw_guest_tray_set_logo(AsbRwGuestTray *t, uint32_t style)
+{
+    if (!t || style > ASB_RW_LOGO_MONOCHROME) return;
+    if ((uint32_t)InterlockedExchange(&t->logo, (LONG)style) != style) PostMessageW(t->hwnd, WM_TRAY_LOGO, 0, 0);
+}
+
 void asb_rw_guest_tray_stop(AsbRwGuestTray *t)
 {
     if (!t) return;
@@ -265,3 +344,7 @@ void asb_rw_guest_tray_stop(AsbRwGuestTray *t)
 HWND asb_rw_guest_tray_window(AsbRwGuestTray *t) { return t ? t->hwnd : NULL; }
 AsbRwFlyout *asb_rw_guest_tray_flyout(AsbRwGuestTray *t) { return t ? t->flyout : NULL; }
 uint32_t asb_rw_guest_tray_adds(AsbRwGuestTray *t) { return t ? t->tray.adds : 0; }
+UINT asb_rw_guest_tray_icon_resource(AsbRwGuestTray *t)
+{
+    return t ? (UINT)InterlockedCompareExchange(&t->logo_resource, 0, 0) : 0;
+}

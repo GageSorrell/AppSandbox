@@ -36,6 +36,10 @@ added-files.txt.
 If the installation has Microsoft-signed guest drivers and the build's drivers are
 only test-signed, the installed drivers are kept, so new VMs work without Test Mode.
 
+.PARAMETER InstallDirectory
+The installation folder to update. When given, it is used instead of LOCAL_INSTALL,
+and .env isn't read.
+
 .PARAMETER SkipBuild
 Install the existing build in bin\ instead of building first.
 
@@ -56,6 +60,7 @@ How long to wait for a VM's Guest Add-on update to finish. The default is 900 se
 #>
 [CmdletBinding()]
 param(
+    [string]$InstallDirectory,
     [switch]$SkipBuild,
     [switch]$SkipGuests,
 
@@ -126,6 +131,8 @@ function Invoke-Elevated {
                  '-GuestBootTimeoutSeconds', $GuestBootTimeoutSeconds,
                  '-GuestUpdateTimeoutSeconds', $GuestUpdateTimeoutSeconds,
                  '-RunDirectory', "`"$runDir`"", '-ParentProcessId', $PID)
+    # A trailing backslash would escape the closing quote.
+    if ($InstallDirectory) { $argList += @('-InstallDirectory', "`"$($InstallDirectory.TrimEnd('\'))`"") }
     if ($SkipBuild) { $argList += '-SkipBuild' }
     if ($SkipGuests) { $argList += '-SkipGuests' }
     $argList = $argList -join ' '
@@ -206,19 +213,25 @@ function Test-PathWithin([string]$Path, [string]$Parent) {
         $p.StartsWith($q + '\', [StringComparison]::OrdinalIgnoreCase)
 }
 
-# Returns the installation folder from LOCAL_INSTALL, or throws if it can't be used.
+# Returns the installation folder from -InstallDirectory or LOCAL_INSTALL, or throws if
+# it can't be used.
 function Resolve-InstallDirectory {
-    $envFile = Join-Path $script:Repo '.env'
-    if (-not (Test-Path -LiteralPath $envFile -PathType Leaf)) {
-        throw "There is no .env file at $envFile. Create one with a line such as: LOCAL_INSTALL=C:\Program Files\AppSandbox"
+    if ($InstallDirectory) {
+        $raw = $InstallDirectory
+        $what = "-InstallDirectory ($raw)"
+    } else {
+        $envFile = Join-Path $script:Repo '.env'
+        if (-not (Test-Path -LiteralPath $envFile -PathType Leaf)) {
+            throw "There is no .env file at $envFile. Create one with a line such as: LOCAL_INSTALL=C:\Program Files\AppSandbox"
+        }
+        $vars = Read-DotEnv $envFile
+        if (-not $vars.ContainsKey('LOCAL_INSTALL') -or [string]::IsNullOrWhiteSpace($vars['LOCAL_INSTALL'])) {
+            throw "LOCAL_INSTALL is not set in $envFile."
+        }
+        $raw = $vars['LOCAL_INSTALL']
+        $what = "LOCAL_INSTALL ($raw)"
     }
-    $vars = Read-DotEnv $envFile
-    if (-not $vars.ContainsKey('LOCAL_INSTALL') -or [string]::IsNullOrWhiteSpace($vars['LOCAL_INSTALL'])) {
-        throw "LOCAL_INSTALL is not set in $envFile."
-    }
-    $raw = $vars['LOCAL_INSTALL']
     $value = [Environment]::ExpandEnvironmentVariables($raw).Trim()
-    $what = "LOCAL_INSTALL ($raw)"
 
     if ($value -match '^(\\\\|//)') {
         throw "$what is a network path. AppSandbox must be installed on a local drive."
@@ -748,7 +761,7 @@ $script:LogWriter.AutoFlush = $true
 
 $exitCode = 0
 try {
-    Write-Log 'Checking LOCAL_INSTALL' 'Step'
+    Write-Log $(if ($InstallDirectory) { 'Checking the installation folder' } else { 'Checking LOCAL_INSTALL' }) 'Step'
     $install = Resolve-InstallDirectory
     $installKind = if ($install.IsNew) { 'new installation' } else { 'existing installation' }
     Write-Log "Installing to $($install.Path) ($installKind)."

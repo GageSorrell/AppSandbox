@@ -55,7 +55,7 @@ int asb_rw_type_channel(uint16_t type)
     case ASB_RW_ACTIVATE_ACK: case ASB_RW_CLOSE_REQUEST: case ASB_RW_CLOSE_RESULT: case ASB_RW_SURFACES:
     case ASB_RW_RESTORE_ALL: case ASB_RW_HIT_TEST_REQUEST: case ASB_RW_HIT_TEST_RESULT: case ASB_RW_WINDOW_STATE:
     case ASB_RW_WINDOW_ICON: case ASB_RW_DRAG_PROBE: case ASB_RW_DRAG_STATE: case ASB_RW_DRAG_ACK:
-    case ASB_RW_CORNER_STYLE:
+    case ASB_RW_CORNER_STYLE: case ASB_RW_LOGO_STYLE:
         return ASB_CH_RW_CONTROL;
     case ASB_RW_FRAME: case ASB_RW_FRAME_RELEASE: case ASB_RW_FRAMES_HELLO: case ASB_RW_POOL_REQUEST:
     case ASB_RW_POOL_SLOT: case ASB_RW_POOL_STATUS: case ASB_RW_SURFACE_END:
@@ -315,6 +315,10 @@ static void enc_payload(Writer *w, uint16_t type, const AsbRwPayload *m)
         if (m->corners.style > ASB_RW_CORNERS_SQUARE) { w->fail = 1; break; }
         w_u32(w, m->corners.style);
         break;
+    case ASB_RW_LOGO_STYLE:
+        if (m->logo.style > ASB_RW_LOGO_MONOCHROME) { w->fail = 1; break; }
+        w_u32(w, m->logo.style);
+        break;
     case ASB_RW_HIT_TEST_REQUEST: case ASB_RW_HIT_TEST_RESULT:
         if (!hit_test_valid(&m->hit_test)) { w->fail = 1; break; }
         w_u64(w, m->hit_test.id); w_u32(w, m->hit_test.serial); w_i32(w, m->hit_test.x); w_i32(w, m->hit_test.y);
@@ -510,6 +514,10 @@ static uint32_t dec_payload(Reader *r, uint16_t type, AsbRwPayload *m, size_t *b
     case ASB_RW_CORNER_STYLE:
         m->corners.style = r_u32(r);
         if (m->corners.style > ASB_RW_CORNERS_SQUARE) r->fail = 1;
+        break;
+    case ASB_RW_LOGO_STYLE:
+        m->logo.style = r_u32(r);
+        if (m->logo.style > ASB_RW_LOGO_MONOCHROME) r->fail = 1;
         break;
     case ASB_RW_HIT_TEST_REQUEST: case ASB_RW_HIT_TEST_RESULT:
         m->hit_test.id = r_u64(r); m->hit_test.serial = r_u32(r); m->hit_test.x = r_i32(r); m->hit_test.y = r_i32(r);

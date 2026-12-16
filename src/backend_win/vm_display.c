@@ -688,18 +688,15 @@ static int display_toolbar_height(VmDisplay *d)
         MulDiv(TOOLBAR_HEIGHT, GetDpiForWindow(d->hwnd), USER_DEFAULT_SCREEN_DPI);
 }
 
-static UINT display_view_menu(VmDisplay *d)
+/* Viewer-thread callback for the title-bar View dropdown, asked each time it opens. */
+static UINT display_menu_items(void *context, UINT which, ViewerChromeMenuItem *items, UINT capacity)
 {
-    RECT anchor;
-    if (!viewer_chrome_menu_anchor(d->chrome, IDC_CHROME_VIEW, &anchor)) return 0;
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return 0;
-    AppendMenuW(menu, MF_STRING | (d->enhanced_mode ? MF_CHECKED : MF_UNCHECKED),
-        IDC_BTN_SESSION_TOGGLE, L"Enhanced Session");
-    UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY,
-        anchor.left, anchor.bottom, 0, d->hwnd, NULL);
-    DestroyMenu(menu);
-    return command;
+    VmDisplay *d = (VmDisplay *)context;
+    if (!d || !d->running || which != IDC_CHROME_VIEW || capacity < 1) return 0;
+    items[0].id = IDC_BTN_SESSION_TOGGLE;
+    items[0].text = L"Enhanced Session";
+    items[0].flags = VIEWER_MENU_TOGGLE | VIEWER_MENU_ENABLED | (d->enhanced_mode ? VIEWER_MENU_CHECKED : 0);
+    return 1;
 }
 
 static void display_reconnect(VmDisplay *d)
@@ -885,7 +882,7 @@ static DWORD WINAPI display_thread_proc(LPVOID param)
 
     winui = d->ole_inited && SUCCEEDED(asb_winui_thread_start());
     if (winui) {
-        ViewerChromeConfig chrome = {FALSE, FALSE, 0};
+        ViewerChromeConfig chrome = {FALSE, FALSE, 0, display_menu_items, d};
         d->chrome = viewer_chrome_create(d->hwnd, &chrome);
     }
     GetClientRect(d->hwnd, &rc);
@@ -1222,9 +1219,9 @@ static LRESULT CALLBACK display_wnd_proc(
     case WM_COMMAND:
         if (d && d->running) {
             UINT command = LOWORD(wp);
-            if (command == IDC_CHROME_VIEW && d->chrome && (ViewerChrome *)lp == d->chrome)
-                command = display_view_menu(d);
-            else if (command != IDC_BTN_SESSION_TOGGLE || !d->btn_toggle || (HWND)lp != d->btn_toggle)
+            /* Enhanced Session from the title-bar View dropdown, or the fallback button. */
+            if (command != IDC_BTN_SESSION_TOGGLE ||
+                !((d->chrome && (ViewerChrome *)lp == d->chrome) || (d->btn_toggle && (HWND)lp == d->btn_toggle)))
                 break;
             if (command == IDC_BTN_SESSION_TOGGLE && d->running) {
                 d->enhanced_mode = !d->enhanced_mode;

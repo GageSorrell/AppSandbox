@@ -71,6 +71,9 @@
  * gives each tracked root and owned window that DWM corner preference (remembering the window's
  * own one first); a window that stops being shared, CORNER_STYLE LEAVE and closing the session
  * put the remembered preference back. Popups are not touched.
+ *
+ * Logo style (ASB_RW_CAP_LOGO, ops.logo): LOGO_STYLE hands the host's logo choice to ops.logo
+ * (the guest tray icon).
  */
 #ifndef REMOTE_WINDOWS_HELPER_H
 #define REMOTE_WINDOWS_HELPER_H
@@ -82,7 +85,7 @@
 extern "C" {
 #endif
 
-#define ASB_RW_HELPER_VERSION ((1u << 16) | (5u << 8) | 0u)   /* 1.5.0 (corner style) */
+#define ASB_RW_HELPER_VERSION ((1u << 16) | (6u << 8) | 0u)   /* 1.6.0 (logo style) */
 #define ASB_RW_HELPER_MAX_REQUESTS 16u
 #define ASB_RW_HELPER_REQUEST_MS   5000u   /* a guest selector request without an answer fails */
 #define ASB_RW_HELPER_MAX_EVENTS 64u
@@ -121,6 +124,8 @@ typedef struct AsbRwHelperOps {
     /* Optional (ASB_RW_CAP_CORNERS, with the window ops): the window's DWM corner preference
        (DWM_WINDOW_CORNER_PREFERENCE): set = 0 reads it into *preference, set = 1 applies it. */
     BOOL (*corner)(void *ctx, HWND hwnd, int set, uint32_t *preference);
+    /* Optional (ASB_RW_CAP_LOGO): the host's logo choice (ASB_RW_LOGO_*) for the guest tray icon. */
+    void (*logo)(void *ctx, uint32_t style);
 } AsbRwHelperOps;
 
 typedef struct AsbRwHelperRoot {

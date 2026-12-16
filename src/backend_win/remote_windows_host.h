@@ -42,6 +42,7 @@ typedef struct AsbRwHostConfig {
     BOOL taskbar_badge;             /* badge the taskbar buttons of guest windows (VM setting) */
     BOOL badge_grayscale;           /* ... in grays only */
     BOOL round_corners;             /* DWM rounded corners on framed proxies (VM setting) */
+    uint32_t logo_style;            /* ASB_RW_LOGO_* for the guest tray icon (app logo setting) */
 } AsbRwHostConfig;
 
 AsbRwHost *asb_rw_host_start(const AsbRwHostConfig *config);

@@ -40,7 +40,9 @@
  * selection flyout (left click) or offers "Restore all windows" / "Exit" (right click). The
  * control thread owns every action: toggles become guest selector requests to the host,
  * Restore all restores every shared window, Exit restores everything and exits with
- * EXIT_USER, which tells the service not to start the helper again in this session.
+ * EXIT_USER, which tells the service not to start the helper again in this session. The tray
+ * icon shows the logo chosen in the host's settings (LOGO_STYLE, ASB_RW_CAP_LOGO), remembered in
+ * HKCU\Software\AppSandbox\RemoteWindows\Logo so the next start shows it before a host connects.
  *
  * Drag and drop (eh6.9, remote_windows_files.cpp): the file bridge serves channel 11 while a
  * control session exists; DRAG_PROBE / DRAG_ACK reach it through the helper session and its
@@ -193,6 +195,33 @@ static void logf_(const char *fmt, ...)
     vsnprintf(text, sizeof(text), fmt, args);
     va_end(args);
     log_line(text);
+}
+
+/* ---- tray logo: the host's logo choice (LOGO_STYLE), remembered for the next start ---------- */
+
+#define LOGO_KEY   L"Software\\AppSandbox\\RemoteWindows"
+#define LOGO_VALUE L"Logo"
+static uint32_t g_logo;            /* control thread (and main before it serves) */
+
+static uint32_t load_logo(void)
+{
+    DWORD value = ASB_RW_LOGO_DEFAULT, size = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, LOGO_KEY, LOGO_VALUE, RRF_RT_REG_DWORD, NULL, &value, &size) != ERROR_SUCCESS ||
+        value > ASB_RW_LOGO_MONOCHROME)
+        value = ASB_RW_LOGO_DEFAULT;
+    return value;
+}
+
+/* ops.logo (control thread): shows the host's choice and keeps it for the next start. */
+static void helper_logo(void *ctx, uint32_t style)
+{
+    (void)ctx;
+    if (style > ASB_RW_LOGO_MONOCHROME || style == g_logo) return;
+    DWORD value = style;
+    LSTATUS status = RegSetKeyValueW(HKEY_CURRENT_USER, LOGO_KEY, LOGO_VALUE, REG_DWORD, &value, sizeof(value));
+    logf_("tray: logo %u -> %u%s", g_logo, style, status == ERROR_SUCCESS ? "" : " (not remembered)");
+    g_logo = style;
+    asb_rw_guest_tray_set_logo(g_tray, style);
 }
 
 static uint64_t random64(void)
@@ -495,6 +524,7 @@ static void serve(AsbConn *conn, AsbRwShare *share, AsbRwWin32 *w, AsbRwCapture 
     uint64_t surface_hash = 0;
     asb_rw_ctl_ops(&ops);   /* eh6.6: geometry, close, hit-test, window state, icons; eh6.7: activation */
     if (g_files) ops.drag = helper_drag;   /* eh6.9 */
+    if (g_tray) ops.logo = helper_logo;    /* the host's logo choice for the tray icon */
     uint8_t *buffer = (uint8_t *)malloc(ASB_RW_HEADER_BYTES + ASB_RW_MAX_CONTROL_PAYLOAD);
     uint32_t tag = 0;
     ULONGLONG last_inventory = 0, idle_since = 0;
@@ -702,8 +732,10 @@ int wmain(int argc, wchar_t **argv)
         AsbRwGuestTrayConfig tc;
         memset(&tc, 0, sizeof(tc));
         tc.post = tray_post;
+        g_logo = load_logo();
+        tc.logo = g_logo;
         g_tray = asb_rw_guest_tray_start(&tc);
-        if (g_tray) capabilities |= ASB_RW_CAP_GUEST_SELECTOR;
+        if (g_tray) capabilities |= ASB_RW_CAP_GUEST_SELECTOR | ASB_RW_CAP_LOGO;
         else log_line("start: guest tray unavailable");
         publish_tray(NULL);
     }

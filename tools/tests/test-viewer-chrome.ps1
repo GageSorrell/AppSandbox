@@ -9,12 +9,25 @@ if (!$VisualStudioPath) { throw 'MSVC x64 C++ build tools are required.' }
 $vcvars = Join-Path $VisualStudioPath 'VC\Auxiliary\Build\vcvars64.bat'
 $output = Join-Path $repo 'bin\tests\viewer-chrome'
 New-Item -ItemType Directory -Force -Path $output | Out-Null
-# The viewer keeps the native nonclient frame and reserves a separate client strip for WinUI.
+# The WinUI chrome is the viewer's title bar: it removes the native caption while the window has
+# WS_CAPTION and keeps native resize borders, moving, Snap layouts and the stock window menu.
 $viewer = Get-Content (Join-Path $repo 'src/backend_win/vm_display_idd.c') -Raw
+$chrome = Get-Content (Join-Path $repo 'src/backend_win/viewer_chrome.cpp') -Raw
+$chromeChecks = @(
+    'case WM_NCCALCSIZE:\s*if \(wp && custom_frame\(hwnd\)\)',
+    'return index <= 0 \? HTMINBUTTON : index == 1 \? HTMAXBUTTON : HTCLOSE;',
+    'SendMessageW\(chrome->parent, msg, wp, lp\);',
+    'GetSystemMenu\(parent, FALSE\)',
+    'SetWindowSubclass\(parent, frame_proc'
+)
+foreach ($pattern in $chromeChecks) {
+    if ($chrome -notmatch $pattern) { throw "Viewer title bar integration missing: $pattern" }
+}
 $checks = @(
     'WS_OVERLAPPEDWINDOW \| WS_CLIPCHILDREN',
     'viewer_chrome_create\(d->hwnd, &chrome\)',
     'height \+ idd_chrome_px\(d\)',
+    'viewer_chrome_adjust_window_rect\(d->chrome, &rc, window_style',
     'idd_content_rect\(d, &rc\)\)\s*MoveWindow\(d->render_hwnd',
     'GetForegroundWindow\(\) == d->hwnd && idd_guest_focused\(d\)',
     'viewer_agent_command_allowed\(&agent, d->pending_agent_command, d->pending_agent_work\)',
@@ -23,19 +36,49 @@ $checks = @(
 foreach ($pattern in $checks) {
     if ($viewer -notmatch $pattern) { throw "Viewer integration missing: $pattern" }
 }
-if ($viewer -match 'case WM_NCCALCSIZE|case WM_NCHITTEST') { throw 'Keep standard caption buttons and Snap behavior.' }
+if ($viewer -match 'case WM_NCCALCSIZE|case WM_NCHITTEST') { throw 'The viewer chrome owns the custom frame; keep nonclient handling out of the viewer.' }
 
-# Power / View menus (AppSandbox-kco.2): compile the actual menu builder and mode helpers.
-$functions = foreach ($name in @('idd_resize_available', 'idd_windowed_match_available', 'idd_current_mode_command', 'idd_mode_command_available', 'idd_toggle_match', 'idd_menu_item', 'idd_build_menu')) {
+# Power / View menus (AppSandbox-kco.2): compile the actual menu item list and the mode helpers.
+$capacity = [regex]::Match($viewer, '(?m)^#define IDD_MENU_CAPACITY \d+')
+if (!$capacity.Success) { throw 'IDD_MENU_CAPACITY not found; update harness extraction.' }
+$functions = foreach ($name in @('idd_resize_available', 'idd_windowed_match_available', 'idd_current_mode_command', 'idd_mode_command_available', 'idd_toggle_match', 'idd_menu_item', 'idd_menu_separator', 'idd_menu_items')) {
     $match = [regex]::Match($viewer, "(?ms)^static (?:void|BOOL|UINT|HMENU) $name\(.*?^}")
     if (!$match.Success) { throw "Viewer function $name not found; update harness extraction." }
     $match.Value
 }
-Set-Content (Join-Path $output 'viewer_menu_functions.inc') ($functions -join "`r`n") -Encoding ascii
+Set-Content (Join-Path $output 'viewer_menu_functions.inc') ((@($capacity.Value) + $functions) -join "`r`n") -Encoding ascii
+# The title bar opens WinUI dropdowns filled from idd_menu_items on every open; chosen items come
+# back as WM_COMMAND from the chrome and reach idd_command directly.
+$dropdownChecks = @(
+    'DropDownButton power, view;',
+    'MenuFlyout power_menu, view_menu;',
+    'menu\.ShouldConstrainToRootBounds\(false\);',
+    'menu\.Opening\(\[this, which\]',
+    'config\.menu_items\(config\.menu_context, which, list, VIEWER_CHROME_MENU_CAPACITY\)',
+    'RadioMenuFlyoutItem radio;', 'ToggleMenuFlyoutItem toggle_item;',
+    'entry\.Click\(\[this, id\]\(const auto &, const auto &\) \{ post\(id\); \}\);',
+    '\*chrome->open_menus > 0',
+    'chrome->power_menu\.Hide\(\);\s*chrome->view_menu\.Hide\(\);',
+    # Fullscreen Viewer options: the same items as WinUI submenus, hosted while the title bar is
+    # hidden, counted as chrome focus, and closed by dismiss and by any visibility change.
+    'MenuFlyoutSubItem sub;\s*sub\.Text\(name\);\s*fill_items\(sub\.Items\(\), which\);',
+    'menu\.ShowAt\(target, show\);',
+    'return chrome && \(chrome->options_window \|\|',
+    'chrome->close_options_menu\(false\);',
+    '// Either way the open menus.*\s*viewer_chrome_dismiss_flyouts\(chrome\);'
+)
+foreach ($pattern in $dropdownChecks) {
+    if ($chrome -notmatch $pattern) { throw "Viewer dropdown integration missing: $pattern" }
+}
+if ($chrome -match 'viewer_chrome_menu_anchor' -or
+    $viewer -match 'viewer_chrome_menu_anchor|idd_show_chrome_menu|idd_build_menu|idd_track_menu|TrackPopupMenu') {
+    throw 'The viewer menus are WinUI; do not reintroduce Win32 popup menus.'
+}
 $menuChecks = @(
-    'case IDC_CHROME_POWER:\s*case IDC_CHROME_VIEW:\s*idd_show_chrome_menu\(d, LOWORD\(wp\)\);',
-    'TrackPopupMenuEx\(menu, TPM_RETURNCMD',
-    'if \(command && !d->stop && d->hwnd\) idd_command\(d, command\);',
+    'ViewerChromeConfig chrome = \{ TRUE, TRUE, WM_IDD_TAKE_CONTROL, idd_chrome_menu_items, d \};',
+    'else if \(LOWORD\(wp\) >= IDM_SEND_SAS && LOWORD\(wp\) <= IDM_SHOW_LOG\) idd_command\(d, LOWORD\(wp\)\);',
+    'if \(!viewer_chrome_show_options_menu\(d->chrome, &anchor\)\)',
+    'case WM_IDD_VIEWER_OPTIONS:\s*if \(d && d->fullscreen\) idd_show_fullscreen_menu\(d\);',
     'MAKEINTRESOURCEA\(135\)', 'MAKEINTRESOURCEA\(133\)', 'MAKEINTRESOURCEA\(136\)', 'dwBuildNumber < 18362',
     'config.pszContent = L"Unsaved work in the VM will be lost.";',
     'if \(id == IDM_POWER_STOP && !idd_confirm_force_stop\(d\)\) break;',

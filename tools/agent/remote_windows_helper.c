@@ -298,6 +298,7 @@ uint32_t asb_rw_helper_capabilities(const AsbRwHelperOps *ops, uint32_t base)
         if (ops->foreground && ops->activate && ops->desktop) base |= ASB_RW_CAP_ACTIVATION;
         if (ops->corner) base |= ASB_RW_CAP_CORNERS;
     }
+    if (ops->logo) base |= ASB_RW_CAP_LOGO;
     return base;
 }
 
@@ -356,6 +357,17 @@ static void handle_corners(AsbRwHelper *h, uint32_t request_id, const AsbRwCorne
     if (h->corner_style != cmd->style)
         helper_log(h, "corner style %u -> %u", h->corner_style, cmd->style);
     h->corner_style = cmd->style;   /* applied (or undone) by the next tick's window tracking */
+}
+
+/* ---- logo style ---------------------------------------------------------------------------- */
+
+static void handle_logo(AsbRwHelper *h, uint32_t request_id, const AsbRwLogo *cmd)
+{
+    if (!(h->negotiated.capabilities & ASB_RW_CAP_LOGO) || !(h->capabilities & ASB_RW_CAP_LOGO) || !h->ops.logo) {
+        send_error(h, request_id, ASB_RW_ERR_UPGRADE_REQUIRED, ASB_RW_LOGO_STYLE);
+        return;
+    }
+    h->ops.logo(h->ops.ctx, cmd->style);
 }
 
 /* Window of a current surface (the root or one of its owned/popup windows) of a shared root.
@@ -1016,6 +1028,8 @@ uint32_t asb_rw_helper_open(AsbRwHelper *h, const AsbRwHelperOps *ops, AsbRwShar
         h->capabilities &= ~ASB_RW_CAP_GUEST_SELECTOR;   /* selector rows need the icon op */
     if (!(supported & ASB_RW_CAP_CORNERS))
         h->capabilities &= ~ASB_RW_CAP_CORNERS;
+    if (!(supported & ASB_RW_CAP_LOGO))
+        h->capabilities &= ~ASB_RW_CAP_LOGO;
     if (!session_tag || !h->facts || !h->events || !h->rx || !h->tx || !h->out || !h->roots || !h->targets || !h->claimed ||
         !h->windows || !h->icons) {
         asb_rw_helper_close(h);
@@ -1085,6 +1099,9 @@ uint32_t asb_rw_helper_receive(AsbRwHelper *h, const uint8_t *bytes, size_t len)
         return ASB_RW_OK;
     case ASB_RW_CORNER_STYLE:
         handle_corners(h, header.request_id, &h->rx->corners);
+        return ASB_RW_OK;
+    case ASB_RW_LOGO_STYLE:
+        handle_logo(h, header.request_id, &h->rx->logo);
         return ASB_RW_OK;
     case ASB_RW_ACTIVATE_REQUEST:
         handle_activate(h, header.request_id, &h->rx->activate);

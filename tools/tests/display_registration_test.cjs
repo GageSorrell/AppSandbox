@@ -29,7 +29,7 @@ const html=fs.readFileSync(path.join(root,'web/index.html'),'utf8');
 assert.match(html,/<script src="display-resolution\.js"><\/script>/);
 assert(html.indexOf('display-resolution.js')<html.indexOf('src="app.js"'));
 const overlay=fs.readFileSync(path.join(root,'web/agent-overlay.html'),'utf8');
-// kco.2: viewer options are native Power/View menus; the overlay keeps only the strip button.
+// kco.2: viewer options are the host's WinUI Power/View menus; the overlay keeps only the strip button.
 assert(!/data-option|viewer-menu|viewer_option:/.test(overlay),'the web viewer menu is gone');
 assert.match(overlay,/s\.windowsControls===true/);
 const header=fs.readFileSync(path.join(root,'src/backend_win/agent_overlay.h'),'utf8');
@@ -38,7 +38,8 @@ assert(!/AGENT_VIEWER_OPTION|agent_overlay_viewer_options/.test(header));
 const viewer=fs.readFileSync(path.join(root,'src/backend_win/vm_display_idd.c'),'utf8');
 assert.match(viewer,/#include "fullscreen_request\.h"/);assert(!viewer.includes('SendMessageTimeoutW'));
 assert(!/GetSystemMenu|WM_INITMENU|g_viewer_commands/.test(viewer),'the window menu is stock');
-assert.match(viewer,/static HMENU idd_build_menu\(VmDisplayIdd \*d, UINT which\)/);
+assert.match(viewer,/static UINT idd_menu_items\(VmDisplayIdd \*d, UINT which, ViewerChromeMenuItem \*items, UINT capacity\)/);
+assert.match(viewer,/viewer_chrome_show_options_menu\(d->chrome, &anchor\)/);
 assert.match(viewer,/PostMessageW\(d->main_hwnd, WM_VM_DISPLAY_POWER,/);
 const ui=fs.readFileSync(path.join(root,'src/app_win/ui.c'),'utf8');
 assert.match(ui,/case WM_VM_DISPLAY_POWER:[^]*?safe_destroy_rdp\(i\);\s*safe_destroy_idd\(i\);[^]*?asb_vm_stop[^]*?asb_vm_shutdown[^]*?send_vm_list\(\);/);

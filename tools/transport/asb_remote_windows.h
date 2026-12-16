@@ -110,6 +110,8 @@ typedef enum AsbRwType {
     ASB_RW_DRAG_ACK = 22,              /* host -> guest: AsbRwDrag, allow / cancel / button released */
     /* only while ASB_RW_CAP_CORNERS is negotiated; see "Corner style" below */
     ASB_RW_CORNER_STYLE = 23,          /* host -> guest: AsbRwCorners for every shared framed window */
+    /* only while ASB_RW_CAP_LOGO is negotiated; see "Logo style" below */
+    ASB_RW_LOGO_STYLE = 24,            /* host -> guest: AsbRwLogo, the host's logo choice for the guest tray */
     /* frames (channel 10); see "Frame channel" below */
     ASB_RW_FRAME = 32,                 /* guest -> host: AsbRwFrameHeader + data_bytes */
     ASB_RW_FRAME_RELEASE = 33,         /* host -> guest: resource/slot may be reused */
@@ -177,7 +179,8 @@ const char *asb_rw_error_text(uint32_t code);   /* actionable English message */
 #define ASB_RW_CAP_FILES_FROM_GUEST 0x00000200u
 #define ASB_RW_CAP_GUEST_SELECTOR   0x00000400u   /* guest tray flyout */
 #define ASB_RW_CAP_CORNERS          0x00000800u   /* CORNER_STYLE (optional) */
-#define ASB_RW_CAP_KNOWN_MASK       0x00000FFFu
+#define ASB_RW_CAP_LOGO             0x00001000u   /* LOGO_STYLE (optional) */
+#define ASB_RW_CAP_KNOWN_MASK       0x00001FFFu
 /* Minimum set for sharing; anything less means "upgrade the guest components". */
 #define ASB_RW_CAP_REQUIRED (ASB_RW_CAP_INVENTORY | ASB_RW_CAP_SELECTION | ASB_RW_CAP_PRIVATE_DISPLAY | \
                              ASB_RW_CAP_FRAMES_CPU | ASB_RW_CAP_POPUPS | ASB_RW_CAP_GEOMETRY | \
@@ -354,6 +357,19 @@ typedef struct AsbRwClose { uint64_t id; uint32_t error; } AsbRwClose;
 #define ASB_RW_CORNERS_ROUND  1u
 #define ASB_RW_CORNERS_SQUARE 2u
 typedef struct AsbRwCorners { uint32_t style; } AsbRwCorners;
+
+/*
+ * ---- Logo style (ASB_RW_CAP_LOGO on both sides; optional) ----
+ *   LOGO_STYLE  host -> guest, sent after HELLO (and again when it changes): the logo chosen in
+ *               the host's AppSandbox settings. The helper shows the same logo as its guest tray
+ *               icon (MONOCHROME follows the guest taskbar's light/dark theme, as the host's tray
+ *               icon does) and remembers it for its next start. Older peers keep the default logo.
+ *               The values match the host's AppLogo (app_logo.h).
+ */
+#define ASB_RW_LOGO_DEFAULT    0u
+#define ASB_RW_LOGO_FLUENT     1u
+#define ASB_RW_LOGO_MONOCHROME 2u
+typedef struct AsbRwLogo { uint32_t style; } AsbRwLogo;
 
 #define ASB_RW_SURFACE_ROOT    1u
 #define ASB_RW_SURFACE_OWNED   2u   /* owned dialog/window */
@@ -574,6 +590,7 @@ typedef union AsbRwPayload {
     AsbRwActivate activate;
     AsbRwClose close;
     AsbRwCorners corners;
+    AsbRwLogo logo;
     AsbRwHitTest hit_test;
     AsbRwWindowState window_state;
     AsbRwWindowIcon window_icon;

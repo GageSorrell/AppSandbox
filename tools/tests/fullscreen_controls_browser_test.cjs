@@ -29,7 +29,7 @@ const {chromium}=require(path.join(repo,'bin/tests/ui-deps/node_modules/playwrig
   await send({type:'fullscreen_pointer',zone:2});await page.waitForTimeout(250);assert(!await visible());
   await send({type:'fullscreen_pointer',zone:0});await page.waitForTimeout(300);assert(!await visible());
   await send({type:'fullscreen_pointer',zone:2});await page.waitForTimeout(550);assert(await visible());
-  // Viewer options asks the host for its native Power/View menu (kco.2); no web menu or option protocol.
+  // Viewer options asks the host for its WinUI Power/View menu (kco.2); no web menu or option protocol.
   const asks=()=>page.evaluate(()=>messages.filter(m=>m==='viewer_options').length);
   assert.equal(await page.locator('#viewer-menu').count(),0);
   await click('#viewer-options');assert.equal(await asks(),1);assert(await visible());

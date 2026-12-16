@@ -375,6 +375,7 @@ static void idd_poll_mouse_position(VmDisplayIdd *d);
 static BOOL idd_send_size_request(VmDisplayIdd *d, SOCKET s);
 static void idd_update_display_size(VmDisplayIdd *d, BOOL follow);
 static void idd_enable_dark_menus(HWND hwnd);
+static UINT idd_chrome_menu_items(void *context, UINT which, ViewerChromeMenuItem *items, UINT capacity);
 
 /* ---- Window class ---- */
 
@@ -383,7 +384,8 @@ static const wchar_t *IDD_RENDER_CLASS  = L"AppSandboxIddRender";
 static const wchar_t *IDD_LOG_CLASS     = L"AppSandboxIddLog";
 
 /* Power / View menu commands (AppSandbox-kco.2). The window menu is stock; these IDs only reach
-   idd_command from the title-bar menus and the fullscreen Viewer options menu. */
+   idd_command from the title-bar dropdowns and the fullscreen Viewer options menu. Keep
+   IDM_SEND_SAS first and IDM_SHOW_LOG last: the chrome's WM_COMMAND accepts exactly that range. */
 enum {
     IDM_SEND_SAS = 0x1000, IDM_POWER_SHUTDOWN, IDM_POWER_STOP, IDM_CLOSE_WINDOW,
     IDM_MODE_RESIZE_GUEST, IDM_MODE_RESIZE_WINDOW, IDM_MODE_FIXED, IDM_SCALE_TO_FIT, IDM_RESIZE_HINT,
@@ -1767,12 +1769,12 @@ static BOOL idd_content_rect(VmDisplayIdd *d, RECT *rc)
     return TRUE;
 }
 
-/* Keep guest pixels below the toolbar and outside the native nonclient frame. */
+/* Keep guest pixels below the title bar and inside the side and bottom resize borders. */
 static BOOL idd_window_size_for_content(VmDisplayIdd *d, UINT width, UINT height, SIZE *size)
 {
     DWORD window_style = (DWORD)GetWindowLongW(d->hwnd, GWL_STYLE);
     RECT rc = {0, 0, (LONG)width, (LONG)(height + idd_chrome_px(d))};
-    if (!AdjustWindowRectExForDpi(&rc, window_style, FALSE,
+    if (!viewer_chrome_adjust_window_rect(d->chrome, &rc, window_style,
         (DWORD)GetWindowLongW(d->hwnd, GWL_EXSTYLE), GetDpiForWindow(d->hwnd)))
         return FALSE;
     size->cx = rc.right - rc.left;
@@ -3256,7 +3258,7 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
     app_logo_attach(d->hwnd);
     DwmSetWindowAttribute(d->hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_caption, sizeof(dark_caption));
     if (winui) {
-        ViewerChromeConfig chrome = { TRUE, TRUE, WM_IDD_TAKE_CONTROL };
+        ViewerChromeConfig chrome = { TRUE, TRUE, WM_IDD_TAKE_CONTROL, idd_chrome_menu_items, d };
         d->chrome = viewer_chrome_create(d->hwnd, &chrome);
     }
     if (!d->chrome) ui_log(L"IDD: The WinUI viewer toolbar could not be created.");
@@ -3659,60 +3661,84 @@ static void idd_toggle_match(VmDisplayIdd *d)
     if (enabled) idd_update_display_size(d, TRUE);
 }
 
-static void idd_menu_item(HMENU menu, UINT id, const wchar_t *text, BOOL enabled, BOOL checked)
+#define IDD_MENU_CAPACITY 24
+
+static void idd_menu_item(ViewerChromeMenuItem *items, UINT *count, UINT id, const wchar_t *text,
+                          UINT kind, BOOL enabled, BOOL checked)
 {
-    AppendMenuW(menu, MF_STRING | (enabled ? MF_ENABLED : MF_GRAYED) | (checked ? MF_CHECKED : MF_UNCHECKED),
-                id, text);
+    if (*count >= IDD_MENU_CAPACITY) return;
+    items[*count].id = id;
+    items[*count].text = text;
+    items[*count].flags = kind | (enabled ? VIEWER_MENU_ENABLED : 0) | (checked ? VIEWER_MENU_CHECKED : 0);
+    (*count)++;
 }
 
-/* Builds a menu from the current state; every open gets a fresh one, so checks never go stale. */
-static HMENU idd_build_menu(VmDisplayIdd *d, UINT which)
+static void idd_menu_separator(ViewerChromeMenuItem *items, UINT *count)
+{
+    idd_menu_item(items, count, 0, NULL, VIEWER_MENU_SEPARATOR, FALSE, FALSE);
+}
+
+/* Describes a menu from the current state; every open gets a fresh one, so checks never go stale.
+   The title-bar dropdowns and the fullscreen Viewer options menu share this list. */
+static UINT idd_menu_items(VmDisplayIdd *d, UINT which, ViewerChromeMenuItem *items, UINT capacity)
 {
     AsbVm vm = (AsbVm)asb_find_vm_by_id(d->vm_id);
     BOOL windows = _wcsicmp(d->os_type, L"windows") == 0;
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return NULL;
+    UINT count = 0;
+    if (capacity < IDD_MENU_CAPACITY) return 0;
     if (which == IDC_CHROME_POWER) {
         if (windows) {
-            idd_menu_item(menu, IDM_SEND_SAS, L"Send Ctrl+Alt+Del", asb_vm_sas_supported(vm), FALSE);
-            AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+            idd_menu_item(items, &count, IDM_SEND_SAS, L"Send Ctrl+Alt+Del", VIEWER_MENU_COMMAND,
+                          asb_vm_sas_supported(vm), FALSE);
+            idd_menu_separator(items, &count);
         }
-        idd_menu_item(menu, IDM_POWER_SHUTDOWN, L"Shut Down", TRUE, FALSE);
-        idd_menu_item(menu, IDM_POWER_STOP, L"Force Stop", TRUE, FALSE);
-        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-        idd_menu_item(menu, IDM_CLOSE_WINDOW, L"Close Window", TRUE, FALSE);
-        return menu;
+        idd_menu_item(items, &count, IDM_POWER_SHUTDOWN, L"Shut Down", VIEWER_MENU_COMMAND, TRUE, FALSE);
+        idd_menu_item(items, &count, IDM_POWER_STOP, L"Force Stop", VIEWER_MENU_COMMAND, TRUE, FALSE);
+        idd_menu_separator(items, &count);
+        idd_menu_item(items, &count, IDM_CLOSE_WINDOW, L"Close Window", VIEWER_MENU_COMMAND, TRUE, FALSE);
+        return count;
     }
     {
         UINT current = idd_current_mode_command(d);
-        idd_menu_item(menu, IDM_MODE_RESIZE_GUEST, L"Resize Display to Window",
-                      idd_mode_command_available(d, IDM_MODE_RESIZE_GUEST), FALSE);
-        idd_menu_item(menu, IDM_MODE_RESIZE_WINDOW, L"Resize Window to Display",
-                      idd_mode_command_available(d, IDM_MODE_RESIZE_WINDOW), FALSE);
-        idd_menu_item(menu, IDM_MODE_FIXED, L"Fixed Resolution",
-                      idd_mode_command_available(d, IDM_MODE_FIXED), FALSE);
-        CheckMenuRadioItem(menu, IDM_MODE_RESIZE_GUEST, IDM_MODE_FIXED, current, MF_BYCOMMAND);
+        idd_menu_item(items, &count, IDM_MODE_RESIZE_GUEST, L"Resize Display to Window", VIEWER_MENU_RADIO,
+                      idd_mode_command_available(d, IDM_MODE_RESIZE_GUEST), current == IDM_MODE_RESIZE_GUEST);
+        idd_menu_item(items, &count, IDM_MODE_RESIZE_WINDOW, L"Resize Window to Display", VIEWER_MENU_RADIO,
+                      idd_mode_command_available(d, IDM_MODE_RESIZE_WINDOW), current == IDM_MODE_RESIZE_WINDOW);
+        idd_menu_item(items, &count, IDM_MODE_FIXED, L"Fixed Resolution", VIEWER_MENU_RADIO,
+                      idd_mode_command_available(d, IDM_MODE_FIXED), current == IDM_MODE_FIXED);
         /* Fixed mode always scales to fit until eh6.14 adds unscaled (1:1) rendering. */
-        idd_menu_item(menu, IDM_SCALE_TO_FIT, L"Scale to Fit", FALSE, TRUE);
+        idd_menu_item(items, &count, IDM_SCALE_TO_FIT, L"Scale to Fit", VIEWER_MENU_TOGGLE, FALSE, TRUE);
         if (!idd_resize_available(d))
-            idd_menu_item(menu, IDM_RESIZE_HINT, L"Resizing modes need the AppSandbox display driver in the guest",
-                          FALSE, FALSE);
+            idd_menu_item(items, &count, IDM_RESIZE_HINT,
+                          L"Resizing modes need the AppSandbox display driver in the guest",
+                          VIEWER_MENU_COMMAND, FALSE, FALSE);
     }
-    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    idd_menu_item(menu, IDM_FULLSCREEN, L"Fullscreen", d->fullscreen || agent_overlay_is_ready(d->agent_overlay),
-                  d->fullscreen);
-    idd_menu_item(menu, IDM_PIN_CONTROLS, L"Pin Fullscreen Controls", TRUE, d->fullscreen_pinned);
-    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    idd_menu_item(menu, IDM_SHARE_CLIPBOARD, L"Share Clipboard", TRUE, d->share_clipboard);
-    idd_menu_item(menu, IDM_XMIT_HOTKEYS, L"Transmit Keyboard Hotkeys", TRUE, d->transmit_hotkeys);
-    idd_menu_item(menu, IDM_AUDIO_MUTE, L"Mute Audio", TRUE, d->audio_muted);
+    idd_menu_separator(items, &count);
+    idd_menu_item(items, &count, IDM_FULLSCREEN, L"Fullscreen", VIEWER_MENU_TOGGLE,
+                  d->fullscreen || agent_overlay_is_ready(d->agent_overlay), d->fullscreen);
+    idd_menu_item(items, &count, IDM_PIN_CONTROLS, L"Pin Fullscreen Controls", VIEWER_MENU_TOGGLE,
+                  TRUE, d->fullscreen_pinned);
+    idd_menu_separator(items, &count);
+    idd_menu_item(items, &count, IDM_SHARE_CLIPBOARD, L"Share Clipboard", VIEWER_MENU_TOGGLE,
+                  TRUE, d->share_clipboard);
+    idd_menu_item(items, &count, IDM_XMIT_HOTKEYS, L"Transmit Keyboard Hotkeys", VIEWER_MENU_TOGGLE,
+                  TRUE, d->transmit_hotkeys);
+    idd_menu_item(items, &count, IDM_AUDIO_MUTE, L"Mute Audio", VIEWER_MENU_TOGGLE, TRUE, d->audio_muted);
     if (windows) {
         int state = asb_vm_display_monitor_state(vm);
-        idd_menu_item(menu, IDM_AUTO_DISPLAYS, L"Automatically Disable Non-AppSandbox Displays", state >= 0, state > 0);
+        idd_menu_item(items, &count, IDM_AUTO_DISPLAYS, L"Automatically Disable Non-AppSandbox Displays",
+                      VIEWER_MENU_TOGGLE, state >= 0, state > 0);
     }
-    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    idd_menu_item(menu, IDM_SHOW_LOG, L"Show Log", TRUE, FALSE);
-    return menu;
+    idd_menu_separator(items, &count);
+    idd_menu_item(items, &count, IDM_SHOW_LOG, L"Show Log", VIEWER_MENU_COMMAND, TRUE, FALSE);
+    return count;
+}
+
+/* Viewer-thread callback: the title-bar dropdowns ask for their items each time they open. */
+static UINT idd_chrome_menu_items(void *context, UINT which, ViewerChromeMenuItem *items, UINT capacity)
+{
+    VmDisplayIdd *d = (VmDisplayIdd *)context;
+    return d && !d->stop && !d->fullscreen_entry_active ? idd_menu_items(d, which, items, capacity) : 0;
 }
 
 static BOOL idd_confirm_force_stop(VmDisplayIdd *d)
@@ -3826,44 +3852,26 @@ static void idd_command(VmDisplayIdd *d, UINT id)
     }
 }
 
-/* Runs a menu modally under (or centered below) the anchor and dispatches the choice. */
-static void idd_track_menu(VmDisplayIdd *d, HMENU menu, const RECT *anchor, BOOL centered)
-{
-    TPMPARAMS params = { sizeof(params) };
-    UINT command;
-    if (!menu) return;
-    idd_enable_dark_menus(d->hwnd);
-    params.rcExclude = *anchor;
-    command = (UINT)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_TOPALIGN | TPM_VERTICAL |
-        (centered ? TPM_CENTERALIGN : TPM_LEFTALIGN),
-        centered ? (anchor->left + anchor->right) / 2 : anchor->left, anchor->bottom, d->hwnd, &params);
-    DestroyMenu(menu);
-    if (command && !d->stop && d->hwnd) idd_command(d, command);
-}
-
-static void idd_show_chrome_menu(VmDisplayIdd *d, UINT which)
-{
-    RECT anchor;
-    if (viewer_chrome_menu_anchor(d->chrome, which, &anchor))
-        idd_track_menu(d, idd_build_menu(d, which), &anchor, FALSE);
-}
-
-/* Fullscreen strip Viewer options button: Power and View as submenus. */
+/* Fullscreen strip Viewer options button: Power and View as WinUI submenus, centered below the
+   button. Chosen items come back through WM_COMMAND from the chrome, as in the title bar. */
 static void idd_show_fullscreen_menu(VmDisplayIdd *d)
 {
-    HMENU menu = CreatePopupMenu(), power, view;
     RECT anchor;
-    if (!menu) return;
-    power = idd_build_menu(d, IDC_CHROME_POWER);
-    view = idd_build_menu(d, IDC_CHROME_VIEW);
-    if (power) AppendMenuW(menu, MF_POPUP, (UINT_PTR)power, L"Power");
-    if (view) AppendMenuW(menu, MF_POPUP, (UINT_PTR)view, L"View");
+    if (!d->chrome) {
+        idd_log(d, L"Viewer options need the WinUI viewer controls, which could not be created.");
+        return;
+    }
     if (!agent_overlay_options_anchor(d->agent_overlay, &anchor)) {
         POINT cursor = {0};
         GetCursorPos(&cursor);
         SetRect(&anchor, cursor.x, cursor.y, cursor.x + 1, cursor.y + 1);
     }
-    idd_track_menu(d, menu, &anchor, TRUE);
+    /* Release what the guest holds before the menu takes keyboard and pointer input. */
+    idd_flush_held_keys(d);
+    idd_flush_mouse_buttons(d);
+    if (!viewer_chrome_show_options_menu(d->chrome, &anchor))
+        idd_log(d, L"Could not open Viewer options.");
+    idd_update_relative_mouse(d);
 }
 
 static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -3896,15 +3904,9 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
     case WM_COMMAND:
         if (d && !d->stop && !d->fullscreen_entry_active && d->chrome && (ViewerChrome *)lp == d->chrome) {
-            switch (LOWORD(wp)) {
-            case IDC_CHROME_POWER:
-            case IDC_CHROME_VIEW:
-                idd_show_chrome_menu(d, LOWORD(wp));
-                break;
-            case IDC_CHROME_FULLSCREEN:
-                vm_display_idd_set_fullscreen(d, TRUE);
-                break;
-            }
+            /* The Fullscreen button, or an item chosen in the title-bar Power and View dropdowns. */
+            if (LOWORD(wp) == IDC_CHROME_FULLSCREEN) vm_display_idd_set_fullscreen(d, TRUE);
+            else if (LOWORD(wp) >= IDM_SEND_SAS && LOWORD(wp) <= IDM_SHOW_LOG) idd_command(d, LOWORD(wp));
             return 0;
         }
         break;

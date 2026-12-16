@@ -253,6 +253,31 @@ static void test_roundtrips(void)
 
 static void put_u32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
 
+/* LOGO_STYLE: every host logo round trips on the control channel; unknown logos are refused. */
+static void test_logo_codec(void)
+{
+    AsbRwHeader h;
+    size_t n = 0;
+    CHECK_EQ(asb_rw_type_channel(ASB_RW_LOGO_STYLE), ASB_CH_RW_CONTROL);
+    CHECK(ASB_RW_CAP_KNOWN_MASK & ASB_RW_CAP_LOGO);
+    CHECK(!(ASB_RW_CAP_REQUIRED & ASB_RW_CAP_LOGO));   /* optional: older guests still share */
+    for (uint32_t style = ASB_RW_LOGO_DEFAULT; style <= ASB_RW_LOGO_MONOCHROME; ++style) {
+        memset(&g_msg, 0, sizeof(g_msg));
+        g_msg.logo.style = style;
+        n = encode(ASB_RW_LOGO_STYLE, &g_msg, 14);
+        CHECK_EQ(n, ASB_RW_HEADER_BYTES + 4);
+        CHECK_EQ(asb_rw_decode(ASB_CH_RW_CONTROL, g_buf, n, &h, &g_out, NULL, NULL), ASB_RW_OK);
+        CHECK(h.type == ASB_RW_LOGO_STYLE && h.request_id == 14 && g_out.logo.style == style);
+        check_prefixes(ASB_CH_RW_CONTROL, n);
+    }
+    CHECK_EQ(asb_rw_decode(ASB_CH_RW_FRAMES, g_buf, n, &h, &g_out, NULL, NULL), ASB_RW_ERR_WRONG_CHANNEL);
+    put_u32(g_buf + ASB_RW_HEADER_BYTES, ASB_RW_LOGO_MONOCHROME + 1);
+    CHECK_EQ(asb_rw_decode(ASB_CH_RW_CONTROL, g_buf, n, &h, &g_out, NULL, NULL), ASB_RW_ERR_MALFORMED);
+    memset(&g_msg, 0, sizeof(g_msg));
+    g_msg.logo.style = ASB_RW_LOGO_MONOCHROME + 1;
+    CHECK(asb_rw_encode(ASB_RW_LOGO_STYLE, 0, &g_msg, g_buf, sizeof(g_buf), &n) != ASB_RW_OK);
+}
+
 static void test_malformed(void)
 {
     AsbRwHeader h;
@@ -1030,6 +1055,7 @@ int main(void)
 {
     test_channels_and_services();
     test_roundtrips();
+    test_logo_codec();
     test_malformed();
     test_negotiation();
     test_errors();

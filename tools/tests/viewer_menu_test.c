@@ -1,6 +1,7 @@
-/* Viewer Power / View menus (AppSandbox-kco.2): the actual menu builder and display-mode helpers
-   from vm_display_idd.c (extracted by test-viewer-chrome.ps1), with VM access substituted. Menus are
-   real Win32 popup menus, inspected item by item. */
+/* Viewer Power / View menus (AppSandbox-kco.2): the actual menu item list and display-mode helpers
+   from vm_display_idd.c (extracted by test-viewer-chrome.ps1), with VM access substituted. The list
+   feeds the WinUI title-bar dropdowns and the fullscreen Viewer options submenus; it is inspected
+   item by item. */
 #include <winsock2.h>
 #include <windows.h>
 #include <stdio.h>
@@ -44,34 +45,36 @@ static void idd_toggle_windowed_match(VmDisplayIdd *d)
 static void idd_update_display_size(VmDisplayIdd *d, BOOL follow) { (void)d; CHECK(follow); ++size_updates; }
 #include "viewer_menu_functions.inc"
 
-typedef struct Item { UINT id; wchar_t text[96]; UINT state; UINT type; HMENU sub; } Item;
-
-static int items(HMENU menu, Item *out, int max)
+/* The chrome passes VIEWER_CHROME_MENU_CAPACITY; the list must fit it. */
+static int items(VmDisplayIdd *d, UINT which, ViewerChromeMenuItem *out)
 {
-    int n = GetMenuItemCount(menu), i;
-    CHECK(n > 0 && n <= max);
-    for (i = 0; i < n; ++i) {
-        MENUITEMINFOW info = { sizeof(info) };
-        info.fMask = MIIM_ID | MIIM_STATE | MIIM_FTYPE | MIIM_STRING | MIIM_SUBMENU;
-        info.dwTypeData = out[i].text;
-        info.cch = ARRAYSIZE(out[i].text);
-        out[i].text[0] = 0;
-        CHECK(GetMenuItemInfoW(menu, (UINT)i, TRUE, &info));
-        out[i].id = info.wID; out[i].state = info.fState; out[i].type = info.fType; out[i].sub = info.hSubMenu;
-    }
-    return n;
+    UINT n = idd_menu_items(d, which, out, VIEWER_CHROME_MENU_CAPACITY);
+    CHECK(n > 0 && n <= IDD_MENU_CAPACITY && IDD_MENU_CAPACITY <= VIEWER_CHROME_MENU_CAPACITY);
+    return (int)n;
 }
 
-static const Item *find(const Item *list, int n, UINT id)
+static const ViewerChromeMenuItem *find(const ViewerChromeMenuItem *list, int n, UINT id)
 {
     int i;
-    for (i = 0; i < n; ++i) if (list[i].id == id && !(list[i].type & MFT_SEPARATOR)) return &list[i];
+    for (i = 0; i < n; ++i) if (list[i].id == id && !(list[i].flags & VIEWER_MENU_SEPARATOR)) return &list[i];
     return NULL;
 }
 
-static BOOL enabled(const Item *item) { return item && !(item->state & (MFS_DISABLED | MFS_GRAYED)); }
-static BOOL checked(const Item *item) { return item && (item->state & MFS_CHECKED); }
-static BOOL radio(const Item *item) { return item && (item->type & MFT_RADIOCHECK); }
+static BOOL enabled(const ViewerChromeMenuItem *item) { return item && (item->flags & VIEWER_MENU_ENABLED); }
+static BOOL checked(const ViewerChromeMenuItem *item) { return item && (item->flags & VIEWER_MENU_CHECKED); }
+static BOOL radio(const ViewerChromeMenuItem *item) { return item && (item->flags & VIEWER_MENU_RADIO); }
+static UINT kind(const ViewerChromeMenuItem *item)
+{ return item->flags & (VIEWER_MENU_SEPARATOR | VIEWER_MENU_RADIO | VIEWER_MENU_TOGGLE); }
+
+static void layout(const ViewerChromeMenuItem *list, int n, const wchar_t *const *expected, int count)
+{
+    int i;
+    CHECK(n == count);
+    for (i = 0; i < n; ++i) {
+        if (!*expected[i]) CHECK(kind(&list[i]) == VIEWER_MENU_SEPARATOR && !list[i].text);
+        else CHECK(list[i].text && !wcscmp(list[i].text, expected[i]));
+    }
+}
 
 static void reset(VmDisplayIdd *d, const wchar_t *os)
 {
@@ -96,56 +99,53 @@ int main(void)
         L"Share Clipboard", L"Transmit Keyboard Hotkeys", L"Mute Audio", L"Automatically Disable Non-AppSandbox Displays",
         L"", L"Show Log" };
     VmDisplayIdd d;
-    Item list[32];
-    HMENU menu;
+    ViewerChromeMenuItem list[VIEWER_CHROME_MENU_CAPACITY];
     int n, i;
 
-    /* Power, Windows guest: Ctrl+Alt+Del follows asb_vm_sas_supported. */
+    /* Power, Windows guest: Ctrl+Alt+Del follows asb_vm_sas_supported; every item is a plain command. */
     reset(&d, L"windows");
-    menu = idd_build_menu(&d, IDC_CHROME_POWER);
-    n = items(menu, list, 32);
-    CHECK(n == (int)ARRAYSIZE(power_windows));
-    for (i = 0; i < n; ++i) {
-        if (!*power_windows[i]) CHECK(list[i].type & MFT_SEPARATOR);
-        else CHECK(!wcscmp(list[i].text, power_windows[i]));
-    }
+    n = items(&d, IDC_CHROME_POWER, list);
+    layout(list, n, power_windows, (int)ARRAYSIZE(power_windows));
+    for (i = 0; i < n; ++i) CHECK((list[i].flags & (VIEWER_MENU_RADIO | VIEWER_MENU_TOGGLE)) == 0);
     CHECK(!enabled(find(list, n, IDM_SEND_SAS)));
     CHECK(enabled(find(list, n, IDM_POWER_SHUTDOWN)) && enabled(find(list, n, IDM_POWER_STOP)) && enabled(find(list, n, IDM_CLOSE_WINDOW)));
-    DestroyMenu(menu);
     sas_supported = TRUE;
-    menu = idd_build_menu(&d, IDC_CHROME_POWER); n = items(menu, list, 32);
+    n = items(&d, IDC_CHROME_POWER, list);
     CHECK(enabled(find(list, n, IDM_SEND_SAS)));
-    DestroyMenu(menu);
+
+    /* Too small a buffer gets nothing rather than a truncated menu. */
+    CHECK(idd_menu_items(&d, IDC_CHROME_VIEW, list, IDD_MENU_CAPACITY - 1) == 0);
 
     /* Power, Linux guest: no Ctrl+Alt+Del. */
     reset(&d, L"linux");
-    menu = idd_build_menu(&d, IDC_CHROME_POWER); n = items(menu, list, 32);
+    n = items(&d, IDC_CHROME_POWER, list);
     CHECK(n == 4 && !find(list, n, IDM_SEND_SAS) && !wcscmp(list[0].text, L"Shut Down"));
-    DestroyMenu(menu);
 
     /* View, Windows guest without the resize driver: Fixed (radio), Match unavailable, hint shown. */
     reset(&d, L"windows");
     monitor_state = -1;
-    menu = idd_build_menu(&d, IDC_CHROME_VIEW); n = items(menu, list, 32);
+    n = items(&d, IDC_CHROME_VIEW, list);
     CHECK(radio(find(list, n, IDM_MODE_FIXED)) && checked(find(list, n, IDM_MODE_FIXED)));
     CHECK(!checked(find(list, n, IDM_MODE_RESIZE_GUEST)) && !checked(find(list, n, IDM_MODE_RESIZE_WINDOW)));
     CHECK(!enabled(find(list, n, IDM_MODE_RESIZE_GUEST)) && !enabled(find(list, n, IDM_MODE_FIXED)));
     CHECK(find(list, n, IDM_RESIZE_HINT) && !enabled(find(list, n, IDM_RESIZE_HINT)));
+    CHECK(kind(find(list, n, IDM_RESIZE_HINT)) == VIEWER_MENU_COMMAND);
     CHECK(!wcscmp(find(list, n, IDM_RESIZE_HINT)->text, L"Resizing modes need the AppSandbox display driver in the guest"));
     CHECK(checked(find(list, n, IDM_SCALE_TO_FIT)) && !enabled(find(list, n, IDM_SCALE_TO_FIT)));
     CHECK(!enabled(find(list, n, IDM_FULLSCREEN)));          /* overlay not ready */
     CHECK(!enabled(find(list, n, IDM_AUTO_DISPLAYS)));       /* watcher state unknown */
-    DestroyMenu(menu);
 
-    /* View, Windows guest with resize: exact layout and live checks. */
+    /* View, Windows guest with resize: exact layout, item kinds and live checks. */
     resizable(&d);
     overlay_ready = TRUE; monitor_state = 1;
     d.share_clipboard = TRUE; d.audio_muted = TRUE; d.fullscreen_pinned = TRUE;
-    menu = idd_build_menu(&d, IDC_CHROME_VIEW); n = items(menu, list, 32);
-    CHECK(n == (int)ARRAYSIZE(view_windows));
+    n = items(&d, IDC_CHROME_VIEW, list);
+    layout(list, n, view_windows, (int)ARRAYSIZE(view_windows));
     for (i = 0; i < n; ++i) {
-        if (!*view_windows[i]) CHECK(list[i].type & MFT_SEPARATOR);
-        else CHECK(!wcscmp(list[i].text, view_windows[i]));
+        if (kind(&list[i]) == VIEWER_MENU_SEPARATOR) continue;
+        if (list[i].id >= IDM_MODE_RESIZE_GUEST && list[i].id <= IDM_MODE_FIXED) CHECK(kind(&list[i]) == VIEWER_MENU_RADIO);
+        else if (list[i].id == IDM_SHOW_LOG) CHECK(kind(&list[i]) == VIEWER_MENU_COMMAND);
+        else CHECK(kind(&list[i]) == VIEWER_MENU_TOGGLE);
     }
     CHECK(!find(list, n, IDM_RESIZE_HINT));
     CHECK(enabled(find(list, n, IDM_MODE_RESIZE_GUEST)) && enabled(find(list, n, IDM_MODE_FIXED)));
@@ -154,38 +154,34 @@ int main(void)
     CHECK(checked(find(list, n, IDM_PIN_CONTROLS)) && checked(find(list, n, IDM_SHARE_CLIPBOARD)));
     CHECK(!checked(find(list, n, IDM_XMIT_HOTKEYS)) && checked(find(list, n, IDM_AUDIO_MUTE)));
     CHECK(enabled(find(list, n, IDM_AUTO_DISPLAYS)) && checked(find(list, n, IDM_AUTO_DISPLAYS)));
-    DestroyMenu(menu);
 
-    /* Mode switching: only an available, different mode toggles. */
+    /* Mode switching: only an available, different mode toggles; exactly one radio item is checked. */
     CHECK(idd_current_mode_command(&d) == IDM_MODE_FIXED);
     CHECK(idd_mode_command_available(&d, IDM_MODE_RESIZE_GUEST));
     idd_toggle_match(&d);
     CHECK(windowed_toggles == 1 && idd_current_mode_command(&d) == IDM_MODE_RESIZE_GUEST);
-    menu = idd_build_menu(&d, IDC_CHROME_VIEW); n = items(menu, list, 32);
+    n = items(&d, IDC_CHROME_VIEW, list);
     CHECK(checked(find(list, n, IDM_MODE_RESIZE_GUEST)) && !checked(find(list, n, IDM_MODE_FIXED)));
-    DestroyMenu(menu);
+    CHECK(!checked(find(list, n, IDM_MODE_RESIZE_WINDOW)));
     d.fullscreen = TRUE; /* modes are windowed-only; Fullscreen stays checked and enabled */
-    menu = idd_build_menu(&d, IDC_CHROME_VIEW); n = items(menu, list, 32);
+    n = items(&d, IDC_CHROME_VIEW, list);
     CHECK(!enabled(find(list, n, IDM_MODE_FIXED)) && !enabled(find(list, n, IDM_MODE_RESIZE_GUEST)));
     CHECK(checked(find(list, n, IDM_FULLSCREEN)) && enabled(find(list, n, IDM_FULLSCREEN)));
-    DestroyMenu(menu);
 
     /* View, Linux guest: Resize Display to Window / Resize Window to Display; no Fixed, no watcher. */
     reset(&d, L"linux");
-    menu = idd_build_menu(&d, IDC_CHROME_VIEW); n = items(menu, list, 32);
+    n = items(&d, IDC_CHROME_VIEW, list);
     CHECK(!find(list, n, IDM_AUTO_DISPLAYS));
     CHECK(checked(find(list, n, IDM_MODE_RESIZE_WINDOW)) && find(list, n, IDM_RESIZE_HINT));
     CHECK(!enabled(find(list, n, IDM_MODE_RESIZE_GUEST)));
-    DestroyMenu(menu);
     resizable(&d);
-    menu = idd_build_menu(&d, IDC_CHROME_VIEW); n = items(menu, list, 32);
+    n = items(&d, IDC_CHROME_VIEW, list);
     CHECK(enabled(find(list, n, IDM_MODE_RESIZE_GUEST)) && enabled(find(list, n, IDM_MODE_RESIZE_WINDOW)));
     CHECK(!enabled(find(list, n, IDM_MODE_FIXED)) && !find(list, n, IDM_RESIZE_HINT));
-    DestroyMenu(menu);
     idd_toggle_match(&d);
     CHECK(size_updates == 1 && d.size_mode == DISPLAY_SIZE_WINDOW && idd_current_mode_command(&d) == IDM_MODE_RESIZE_GUEST);
     CHECK(!idd_mode_command_available(&d, IDM_MODE_FIXED));
 
-    puts("PASS viewer menus: Power/View items, order, separators, enablement, checks, radio modes, guest-type gating, mode switching");
+    puts("PASS viewer menus: Power/View items, order, separators, item kinds, enablement, checks, radio modes, guest-type gating, mode switching");
     return 0;
 }

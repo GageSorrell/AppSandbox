@@ -209,6 +209,24 @@ static BOOL rw_wanted(const VmInstance *vm)
            memcmp(&vm->runtime_id, &zero, sizeof(zero)) != 0;
 }
 
+/* The app logo setting as the guest tray's logo (ASB_RW_LOGO_*). */
+static uint32_t rw_logo_style(void)
+{
+    switch (app_logo_preference()) {
+    case APP_LOGO_FLUENT: return ASB_RW_LOGO_FLUENT;
+    case APP_LOGO_MONOCHROME: return ASB_RW_LOGO_MONOCHROME;
+    default: return ASB_RW_LOGO_DEFAULT;
+    }
+}
+
+/* Gives every running guest's tray icon the current app logo. */
+static void rw_sync_logo(void)
+{
+    int i;
+    for (i = 0; i < ASB_MAX_VMS; ++i)
+        if (g_rw_managers[i]) asb_rw_manager_set_logo(asb_rw_host_manager(g_rw_managers[i]), rw_logo_style());
+}
+
 static void reconcile_remote_windows(void)
 {
     int i, k;
@@ -241,6 +259,7 @@ static void reconcile_remote_windows(void)
         config.taskbar_badge = !vm->taskbar_badge_off;
         config.badge_grayscale = vm->taskbar_badge_gray;
         config.round_corners = vm->rw_round_corners;
+        config.logo_style = rw_logo_style();
         g_rw_managers[free_slot] = asb_rw_host_start(&config);
         if (g_rw_managers[free_slot]) g_rw_vm_ids[free_slot] = vm->unique_id;
         else ui_log(L"Remote Windows: sharing manager for \"%s\" could not start.", vm->name);
@@ -1512,6 +1531,7 @@ static void handle_manager_command(const wchar_t *json)
             app_logo_set_preference((AppLogo)logo) == ERROR_SUCCESS) {
             tray_update_logo(NIM_MODIFY);
             tray_sync_theme_timer();
+            rw_sync_logo();
         } else ui_show_alert(L"The logo preference could not be saved.");
         asb_manager_logo(g_manager, app_logo_preference());
     } else if (wcscmp(action, L"getDisplaySettings") == 0) {

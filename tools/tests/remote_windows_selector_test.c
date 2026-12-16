@@ -230,12 +230,15 @@ static uint32_t sfeed(AsbRwSession *s, uint16_t type, uint32_t request_id, const
     return asb_rw_session_receive(s, g_buf, n);
 }
 
+static uint32_t g_session_logo;   /* ops.logo_style of the next session() */
+
 static AsbRwSession *session(uint32_t guest_caps, uint64_t *ids, int n)
 {
     AsbRwSessionOps ops;
     memset(&ops, 0, sizeof(ops));
     ops.send = s_send; ops.log = s_log; ops.proxy_create = s_create; ops.proxy_destroy = s_destroy;
     ops.inventory_icon = s_inventory_icon;
+    ops.logo_style = g_session_logo;
     AsbRwSession *s = asb_rw_session_create(&ops);
     memset(&g_msg, 0, sizeof(g_msg));
     asb_rw_hello_init(&g_msg.hello, ASB_RW_ROLE_GUEST, guest_caps, ASB_RW_HELPER_VERSION, 1, TAG);
@@ -369,6 +372,11 @@ static uint32_t hfeed(AsbRwHelper *h, uint16_t type, uint32_t request_id, const 
     return asb_rw_helper_receive(h, g_buf, n);
 }
 
+static int g_logo_calls;
+static uint32_t g_logo_style;
+static void h_logo(void *ctx, uint32_t style) { (void)ctx; ++g_logo_calls; g_logo_style = style; }
+static int g_helper_logo;   /* open_helper sets ops.logo */
+
 static void open_helper(AsbRwHelper *h, AsbRwShare *share, uint32_t host_caps, uint64_t *ids)
 {
     AsbRwHelperOps ops;
@@ -379,6 +387,7 @@ static void open_helper(AsbRwHelper *h, AsbRwShare *share, uint32_t host_caps, u
     ops.send = h_send; ops.probe = h_probe; ops.log = h_log; ops.enumerate = h_enumerate;
     ops.frames = h_frames; ops.set_rect = h_set_rect; ops.responsive = h_true; ops.post_close = h_true;
     ops.hit_test = h_hit; ops.window_state = h_state; ops.normalize = h_true; ops.icon = h_icon;
+    if (g_helper_logo) ops.logo = h_logo;
     uint32_t caps = asb_rw_helper_capabilities(&ops, GUEST_FULL | ASB_RW_CAP_GUEST_SELECTOR);
     CHECK(caps & ASB_RW_CAP_GUEST_SELECTOR);
     CHECK_EQ(asb_rw_helper_open(h, &ops, share, caps, 1, TAG), ASB_RW_OK);
@@ -503,6 +512,91 @@ static void test_helper(void)
     asb_rw_helper_close(&h);
 }
 
+/* ================================ tray logo (LOGO_STYLE) ================================== */
+
+static void test_logo(void)
+{
+    static AsbRwShare share;
+    static AsbRwHelper h;
+    uint64_t ids[2];
+    AsbRwHeader hd;
+
+    /* Host: a guest with the capability gets the logo right after HELLO, even the default one
+       (the guest may remember another), and again whenever it changes. */
+    reset();
+    g_session_logo = ASB_RW_LOGO_DEFAULT;
+    AsbRwSession *s = session(GUEST_FULL | ASB_RW_CAP_LOGO, ids, 1);
+    CHECK(s->negotiated.capabilities & ASB_RW_CAP_LOGO);
+    CHECK_EQ(count_sent(ASB_RW_LOGO_STYLE), 1);
+    CHECK(sent(ASB_RW_LOGO_STYLE, &hd) && g_rx.logo.style == ASB_RW_LOGO_DEFAULT);
+    reset();
+    asb_rw_session_set_logo(s, ASB_RW_LOGO_MONOCHROME);
+    CHECK(sent(ASB_RW_LOGO_STYLE, NULL) && g_rx.logo.style == ASB_RW_LOGO_MONOCHROME);
+    reset();
+    asb_rw_session_set_logo(s, ASB_RW_LOGO_MONOCHROME + 1);   /* unknown: ignored */
+    CHECK_EQ(count_sent(ASB_RW_LOGO_STYLE), 0);
+    CHECK_EQ(s->ops.logo_style, ASB_RW_LOGO_MONOCHROME);
+    asb_rw_session_destroy(s);
+
+    /* The configured logo is the first one sent; the tray needs no proxies (limited guests too). */
+    reset();
+    g_session_logo = ASB_RW_LOGO_FLUENT;
+    s = session((GUEST_FULL & ~ASB_RW_CAP_GEOMETRY) | ASB_RW_CAP_LOGO, ids, 1);
+    CHECK_EQ(s->phase, ASB_RW_SESSION_LIMITED);
+    CHECK(sent(ASB_RW_LOGO_STYLE, NULL) && g_rx.logo.style == ASB_RW_LOGO_FLUENT);
+    asb_rw_session_destroy(s);
+
+    /* An older guest never hears it; a later change is kept for the next connection. */
+    reset();
+    s = session(GUEST_FULL, ids, 1);
+    CHECK(!(s->negotiated.capabilities & ASB_RW_CAP_LOGO));
+    asb_rw_session_set_logo(s, ASB_RW_LOGO_MONOCHROME);
+    CHECK_EQ(count_sent(ASB_RW_LOGO_STYLE), 0);
+    CHECK_EQ(s->ops.logo_style, ASB_RW_LOGO_MONOCHROME);
+    asb_rw_session_destroy(s);
+    g_session_logo = ASB_RW_LOGO_DEFAULT;
+
+    /* Guest helper with a tray: advertises the capability and hands each logo to ops.logo. */
+    g_helper_logo = 1;
+    g_logo_calls = 0;
+    reset();
+    open_helper(&h, &share, ASB_RW_HOST_CAPS, ids);
+    CHECK(h.capabilities & ASB_RW_CAP_LOGO);
+    CHECK(h.negotiated.capabilities & ASB_RW_CAP_LOGO);
+    reset();
+    memset(&g_msg, 0, sizeof(g_msg));
+    g_msg.logo.style = ASB_RW_LOGO_MONOCHROME;
+    CHECK_EQ(hfeed(&h, ASB_RW_LOGO_STYLE, 0, &g_msg), ASB_RW_OK);
+    CHECK(g_logo_calls == 1 && g_logo_style == ASB_RW_LOGO_MONOCHROME);
+    CHECK(!sent(ASB_RW_ERROR, NULL));
+    asb_rw_helper_close(&h);
+
+    /* An older host does not negotiate it: an unexpected LOGO_STYLE is refused, not applied. */
+    reset();
+    open_helper(&h, &share, ASB_RW_HOST_CAPS & ~ASB_RW_CAP_LOGO, ids);
+    CHECK(!(h.negotiated.capabilities & ASB_RW_CAP_LOGO));
+    reset();
+    g_msg.logo.style = ASB_RW_LOGO_FLUENT;
+    CHECK_EQ(hfeed(&h, ASB_RW_LOGO_STYLE, 3, &g_msg), ASB_RW_OK);
+    CHECK(sent(ASB_RW_ERROR, &hd) && hd.request_id == 3 && g_rx.error.code == ASB_RW_ERR_UPGRADE_REQUIRED &&
+          g_rx.error.detail == ASB_RW_LOGO_STYLE);
+    CHECK_EQ(g_logo_calls, 1);
+    asb_rw_helper_close(&h);
+
+    /* No tray (no ops.logo): the capability is not advertised even when asked for. */
+    g_helper_logo = 0;
+    reset();
+    open_helper(&h, &share, ASB_RW_HOST_CAPS, ids);
+    CHECK(!(h.capabilities & ASB_RW_CAP_LOGO));
+    CHECK(!(h.negotiated.capabilities & ASB_RW_CAP_LOGO));
+    asb_rw_helper_close(&h);
+    AsbRwHelperOps bare;
+    memset(&bare, 0, sizeof(bare));
+    CHECK(!(asb_rw_helper_capabilities(&bare, 0) & ASB_RW_CAP_LOGO));
+    bare.logo = h_logo;
+    CHECK_EQ(asb_rw_helper_capabilities(&bare, 0), ASB_RW_CAP_LOGO);   /* independent of the window ops */
+}
+
 int main(void)
 {
     test_placement();
@@ -520,6 +614,9 @@ int main(void)
     f = g_failures;
     test_helper();
     printf("guest helper     %s\n", g_failures > f ? "FAIL" : "ok");
+    f = g_failures;
+    test_logo();
+    printf("tray logo        %s\n", g_failures > f ? "FAIL" : "ok");
     printf("RESULT %s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

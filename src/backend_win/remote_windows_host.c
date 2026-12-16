@@ -306,6 +306,7 @@ AsbRwHost *asb_rw_host_start(const AsbRwHostConfig *config)
     mc.taskbar_badge = config->taskbar_badge ? 1u : 0u;
     mc.badge_grayscale = config->badge_grayscale ? 1u : 0u;
     mc.corner_style = config->round_corners ? ASB_RW_CORNERS_ROUND : ASB_RW_CORNERS_LEAVE;
+    mc.logo_style = config->logo_style;
     h->manager = asb_rw_manager_start(&mc);
     if (!h->manager) {
         asb_rw_host_stop(h);

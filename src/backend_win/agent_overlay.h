@@ -4,7 +4,7 @@
 typedef struct AgentOverlay AgentOverlay;
 
 /* options_message is posted to notify (wParam 0) when the fullscreen strip's Viewer options button is
-   pressed; the host opens its native Power/View menu at agent_overlay_options_anchor (kco.2). */
+   pressed; the host opens its WinUI Power/View menu at agent_overlay_options_anchor (kco.2). */
 AgentOverlay *agent_overlay_create(HWND render, HWND notify, UINT take_control_message, UINT fullscreen_message, UINT options_message, UINT64 vm_id);
 /* Screen rectangle of the visible Viewer options button; FALSE when it is not shown. */
 BOOL agent_overlay_options_anchor(AgentOverlay *overlay, RECT *screen);

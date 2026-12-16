@@ -125,6 +125,8 @@ typedef struct AsbRwTrayIcon {
 } AsbRwTrayIcon;
 BOOL asb_rw_tray_add(AsbRwTrayIcon *t);
 void asb_rw_tray_remove(AsbRwTrayIcon *t);
+/* Shows a changed t->icon / t->tip (nothing until the icon is added). */
+BOOL asb_rw_tray_update(AsbRwTrayIcon *t);
 /* Call for every message of t->hwnd: re-adds the icon on TaskbarCreated (returns TRUE then). */
 BOOL asb_rw_tray_message(AsbRwTrayIcon *t, UINT msg);
 BOOL asb_rw_tray_rect(const AsbRwTrayIcon *t, RECT *out);

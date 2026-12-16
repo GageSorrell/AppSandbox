@@ -1,2 +1,6 @@
-/* Guest tray icon of the Remote Windows helper (AppSandbox-eh6.8). */
-1 ICON "../../src/app_win/appsandbox.ico"
+/* Guest tray icon of the Remote Windows helper (AppSandbox-eh6.8): one per host logo choice. */
+#include "remote_windows_tray_icons.h"
+ASB_RW_TRAY_ICON_DEFAULT ICON "../../src/app_win/appsandbox.ico"
+ASB_RW_TRAY_ICON_FLUENT ICON "../../src/app_win/appsandbox-fluent.ico"
+ASB_RW_TRAY_ICON_MONO_LIGHT ICON "../../src/app_win/appsandbox-mono-light.ico"
+ASB_RW_TRAY_ICON_MONO_DARK ICON "../../src/app_win/appsandbox-mono-dark.ico"

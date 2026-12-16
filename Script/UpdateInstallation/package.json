@@ -1,0 +1,22 @@
+{
+  "name": "@appsandbox/update-installation",
+  "version": "1.0.0",
+  "private": true,
+  "description": "For a machine that has AppSandbox installed, build AppSandbox in this repo, then update the machine's installation with that build.",
+  "scripts": {
+    "build": "tsc -p ./tsconfig.json",
+    "start": "node ./Distribution/index.js"
+  },
+  "keywords": [],
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12"
+  },
+  "dependencies": {
+    "@effect/platform-node": "^4.2.1",
+    "effect": "^4.2.1"
+  }
+}
