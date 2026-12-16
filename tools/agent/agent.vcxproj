@@ -22,6 +22,7 @@
     <VCProjectVersion>17.0</VCProjectVersion>
     <ProjectGuid>{D4E5F6A7-B8C9-0123-4567-89ABCDEF0123}</ProjectGuid>
     <RootNamespace>agent</RootNamespace>
+    <AsbGuestAddon>true</AsbGuestAddon>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
@@ -159,12 +160,16 @@ xcopy /Y "$(TargetPath)" "$(SolutionDir)release\resources\"</Command>
     <ClCompile Include="remote_windows_display.c" />
     <ClInclude Include="remote_windows_display.h" />
     <ClInclude Include="..\transport\asb_private_display.h" />
+    <ClInclude Include="..\transport\asb_desktop_info.h" />
     <ClCompile Include="gl_vk_provision.c" />
     <ClCompile Include="p9copy.c" />
+    <ClCompile Include="guest_update.c" />
     <ClCompile Include="..\transport\asb_transport.c" />
+    <ClCompile Include="..\transport\asb_desktop_info.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="p9copy.h" />
+    <ClInclude Include="guest_update.h" />
     <ClInclude Include="gl_vk_provision.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

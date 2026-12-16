@@ -229,6 +229,19 @@ def run_vm_lifecycle(spec):
 
         # --- running-state guards (VM is online now) ---
         check("edit RUNNING -> 409", c.edit(name, ramMb=son["ramMb"])[0] == 409)
+        if os_type == "windows11":
+            check("desktop information defaults on", son.get("showDesktopInfo") is True)
+            check("reject mixed live and stopped-only edits",
+                  c.edit(name, showDesktopInfo=False, ramMb=ram)[0] == 409
+                  and st().get("showDesktopInfo") is True)
+            check("reject non-boolean desktop information value",
+                  c.edit(name, showDesktopInfo="false")[0] == 400)
+            code, result = c.edit(name, showDesktopInfo=False)
+            check("desktop information can be disabled live",
+                  code == 200 and result.get("showDesktopInfo") is False and result.get("running") is True)
+        else:
+            check("desktop information is unavailable on this guest OS",
+                  son.get("showDesktopInfo") is None and c.edit(name, showDesktopInfo=False)[0] == 400)
         if caps.get("snapshots"):
             check("snap RUNNING -> 409", c.snap_take(name)[0] == 409)
         else:
@@ -250,11 +263,38 @@ def run_vm_lifecycle(spec):
         sv = boot_online("config applied")
         for field, val in fields:
             check("running reports %s=%s" % (field, val), sv[field] == val, "got=%s" % sv[field])
+        if os_type == "windows11":
+            check("desktop information remains disabled after VM restart", sv.get("showDesktopInfo") is False)
+            code, result = c.edit(name, showDesktopInfo=True)
+            check("desktop information can be re-enabled live",
+                  code == 200 and result.get("showDesktopInfo") is True)
         graceful_down("after config")
 
         # --- edit-validation rejections (stopped) ---
         check("edit odd RAM -> 400", c._req("PUT", "/vms/" + name, {"ramMb": 4001})[0] == 400)
         check("edit gpuMode=9 -> 400", c._req("PUT", "/vms/" + name, {"gpuMode": 9})[0] == 400)
+
+        # --- taskbar badge preference (Windows guests on Windows hosts; null otherwise) ---
+        badge = {"taskbarBadge": True}
+        if caps.get("taskbarBadge") and os_type == "windows11":
+            s0 = st()
+            check("taskbar badge defaults (true, false)",
+                  s0.get("taskbarBadge") is True and s0.get("taskbarBadgeGrayscale") is False, "got=%s" % (s0,))
+            check("edit taskbarBadgeGrayscale=true -> 200", c.edit(name, taskbarBadgeGrayscale=True)[0] == 200)
+            s1 = st()
+            check("grayscale persisted, badge kept",
+                  s1["taskbarBadge"] is True and s1["taskbarBadgeGrayscale"] is True, "got=%s" % (s1,))
+            check("edit taskbarBadge=false -> 200", c.edit(name, taskbarBadge=False)[0] == 200)
+            s2 = st()
+            check("badge off persisted, grayscale kept",
+                  s2["taskbarBadge"] is False and s2["taskbarBadgeGrayscale"] is True, "got=%s" % (s2,))
+            check("edit taskbarBadge=\"yes\" -> 400", c._req("PUT", "/vms/" + name, {"taskbarBadge": "yes"})[0] == 400)
+            check("restore badge defaults -> 200",
+                  c.edit(name, taskbarBadge=True, taskbarBadgeGrayscale=False)[0] == 200)
+        else:
+            check("taskbarBadge null when not applicable", st().get("taskbarBadge") is None)
+            expect = 501 if not caps.get("taskbarBadge") else 400
+            check("edit taskbarBadge -> %d" % expect, c._req("PUT", "/vms/" + name, badge)[0] == expect)
 
         # --- snapshots + branches (Windows-only; capability-gated). Validate the
         #     on-disk artifacts, not just the API list: the base disk and a

@@ -106,7 +106,7 @@ Configure an MCP client for Streamable HTTP using the discovery file's
 | Tool group | Tools |
 |---|---|
 | Discovery | `api_version`, `host_status`, `vm_list` |
-| VMs | `vm_status`, `vm_create`, `vm_edit`, `vm_start`, `vm_shutdown`, `vm_stop`, `vm_delete` |
+| VMs | `vm_status`, `vm_create`, `vm_edit`, `vm_start`, `vm_shutdown`, `vm_stop`, `vm_delete`, `vm_guest_update` |
 | Templates | `template_list`, `template_status`, `template_create`, `template_delete` |
 | Viewer | `display_status`, `display_open`, `display_close` |
 | Screenshots | `screenshot` |
@@ -141,8 +141,9 @@ and MCP URLs are printed in the application log and written to `host.json`.
 ### Platform support
 
 `version()["capabilities"]` advertises `snapshots`, `templates`, `screenshots`,
-`input`, `sshSessions`, `gpuSelection`, `guestOs`, `templateGuestOs`, and
-`networkModes`. `guestOsNames` maps the guest identifiers to display labels.
+`input`, `sshSessions`, `gpuSelection`, `taskbarBadge`, `guestOs`,
+`templateGuestOs`, and `networkModes`. `guestOsNames` maps the guest identifiers
+to display labels.
 Choose operations and guest types using these capabilities.
 
 | Feature | Windows host | macOS host |
@@ -154,6 +155,7 @@ Choose operations and guest types using these capabilities.
 | Streaming SSH and SSH-key deployment | Supported | Supported |
 | Open/close VM viewer | Supported | Supported |
 | GPU selection by `gpuId` | Supported | Unsupported |
+| Taskbar badge on guest windows shown on the host | Windows guests | Unsupported |
 | Network modes | `0` None, `1` NAT, `2` External, `3` Internal | `1` NAT |
 
 The OS identifiers are `windows11`, `ubuntu2604lts`, and `macos27`, selecting
@@ -194,7 +196,8 @@ A VM status object contains:
 ```text
 id, name, osType, osName, diskDirectory, state, running, agentOnline,
 installComplete, building, progress, sshState, sshPort, ramMb,
-hddGb, cpuCores, gpuMode, networkMode, displayOpen, gpuId, gpuName
+hddGb, cpuCores, gpuMode, networkMode, displayOpen, gpuId, gpuName,
+taskbarBadge, taskbarBadgeGrayscale, showDesktopInfo, guestUpdate
 ```
 
 Both hosts derive `state` using the same order:
@@ -211,7 +214,43 @@ Both hosts derive `state` using the same order:
 Use `running` to check whether the VM is powered on and `agentOnline` for guest
 agent availability. `building` and `progress` report provisioning progress.
 `displayOpen` reports viewer presence. Desktop input ownership is reported
-separately by `input_status()`.
+separately by `input_status()`. `taskbarBadge` and `taskbarBadgeGrayscale` are
+booleans for Windows guests on Windows hosts and `null` otherwise. `guestUpdate`
+is described in [Update the Guest Add-on](#update-the-guest-add-on).
+
+## Update the Guest Add-on
+
+On Windows hosts (capability `guestUpdate`), `guest_update(name)` installs this
+host's Guest Add-on in a running Windows VM: the agent service and its helpers
+from the installation's `resources` folder, and any AppSandbox driver whose
+package differs from the guest's copy. The guest copies the files from read-only
+shares that AppSandbox adds when it starts the VM, so a VM started by an older
+AppSandbox must be restarted first. The agent service restarts during the update.
+
+The VM status `guestUpdate` object is `null` for VMs it doesn't apply to. Otherwise it
+contains:
+
+| Field | Meaning |
+|---|---|
+| `state` | `none`, `pending`, `copying`, `installing`, `succeeded`, or `failed` |
+| `available` | The VM is running with the update shares |
+| `installedPackage` | Package the guest reports; `"none"` if it was never updated this way, `null` if unknown or its agent is too old |
+| `targetPackage` | Package of the last request, or `null` |
+| `message` | Why the update failed, or a note such as a driver needing a restart |
+
+`guest_update()` returns `200` with `upToDate: true` when the guest already has
+this host's package. Otherwise it returns `202`; poll `status()` until
+`guestUpdate.state` is `succeeded` or `failed`. A `409` explains why the update
+can't start: `not_supported`, `not_ready`, `restart_required`, `busy`, or
+`agent_too_old`. A guest whose agent predates this feature must be updated by hand
+once, as described in [VM-UPGRADE.md](../../VM-UPGRADE.md).
+
+```python
+code, body = c.guest_update("dev")
+if code == 202:
+    while c.status("dev")["guestUpdate"]["state"] not in ("succeeded", "failed"):
+        time.sleep(2)
+```
 
 ## Create and manage VMs
 
@@ -288,7 +327,7 @@ VM-specific methods below also accept `vm_id=...` in place of `name`.
 | `vm_id(name)` | Resolve a name to its persistent VM ID |
 | `status(name)` | One VM status object |
 | `create(**cfg)` | `(status, body)`; create and auto-start a VM |
-| `edit(name, **fields)` | `(status, body)`; edit a stopped VM |
+| `edit(name, **fields)` | `(status, body)` with the updated VM settings |
 | `start(name, snap_index=-1, branch_index=-1, branch_name=None, open_display=None)` | `(status, body)`; start from the current disk or a supported snapshot/branch |
 | `shutdown(name)` | `(status, body)`; request graceful shutdown |
 | `stop(name)` | `(status, body)`; force power-off |
@@ -302,7 +341,21 @@ VM-specific methods below also accept `vm_id=...` in place of `name`.
 `name`, and `location`; macOS returns an empty GPU-selection list.
 
 `edit()` accepts `ramMb`, `cpuCores`, `gpuMode`, `gpuId`, and `networkMode`.
-The VM must be stopped and its configuration unlocked. Names are fixed at
+On either host, use `edit(name, showDesktopInfo=False)` to hide desktop
+information in a Windows guest. The setting defaults to `true`, persists across
+host restarts, and is sent to the guest when it connects. Send it by itself to
+edit a running VM. VM status and list responses return `showDesktopInfo` as a
+boolean for Windows guests and `null` for other guests.
+
+For Windows guests on Windows hosts it also accepts two booleans:
+
+- `taskbarBadge` (default `true`) badges the host taskbar buttons of the guest's
+  windows shown on the host desktop, in the host's accent color.
+- `taskbarBadgeGrayscale` (default `false`) draws that badge in grays.
+
+Omitted fields keep their saved values. Both apply when the VM next starts.
+Other guests return `400 invalid_arg`, and macOS hosts return `501 not_supported`.
+Hardware, network, and taskbar badge edits require the VM to be stopped. Names are fixed at
 creation. Query failures raise exceptions; action failures are returned in
 the `(status, body)` result.
 
@@ -585,6 +638,7 @@ place of `/template-ids/{template_id}`.
 | POST | `/vm-ids/{vm_id}/start` | Start; optional snapshot/branch and `openDisplay` settings |
 | POST | `/vm-ids/{vm_id}/shutdown` | Graceful shutdown |
 | POST | `/vm-ids/{vm_id}/stop` | Force-stop |
+| POST | `/vm-ids/{vm_id}/guestUpdate` | Update the Guest Add-on (Windows hosts) |
 | POST | `/vm-ids/{vm_id}/delete` | Delete VM |
 | GET, POST | `/templates` | List completed templates or create one |
 | GET, DELETE | `/template-ids/{template_id}` | Read/delete a template, or cancel a build where supported |

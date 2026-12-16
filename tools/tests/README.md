@@ -1,3 +1,21 @@
+# WinUI hosting smoke test
+
+Build the host with NuGet restore enabled (`MSBuild AppSandbox.sln /restore`).
+From an elevated PowerShell window, launch the host smoke window:
+
+```powershell
+Start-Process .\bin\Debug\AppSandbox.exe -ArgumentList '--winui-smoke-test' -Wait
+```
+
+1. With focus in the native edit field, press Tab to enter the WinUI text box.
+   Type a new caption, then press Tab and Space to apply it. Tab again to return
+   to the native field. Shift+Tab should enter the island at Apply.
+2. Use the system caption buttons to maximize and restore the window. Drag the
+   caption to a screen edge to Snap. The native render child and the island
+   should remain visible side by side as the client area resizes.
+3. Close the window and check that the process exits with code 0. The smoke
+   window can run while a VM is active because it never opens the VM core.
+
 # Integrated display validation (gfa.9)
 
 Run from the repository root:
@@ -109,6 +127,17 @@ builds passed with the installed v145 override, including app resource copying.
 These establish policy, API wiring and build behavior; physical mixed-DPI/hotplug,
 native window placement/composition and real guest GPU/CPU resizing remain
 separate Windows 11 host/guest acceptance in `AppSandbox-gfa.10`.
+
+## WinUI viewer toolbar (kua.4)
+
+Run the following checks with MSVC.
+
+- `test-viewer-chrome.ps1` verifies acknowledged agent ownership and permission
+  to grant, revoke, or stop at the current work ID. It also checks the shared
+  Power and View menu model, display-mode availability, the native caption, and
+  guest keyboard routing.
+- `test-windowed-resolution.ps1` and `test-fullscreen-resolution.ps1` exercise
+  content geometry and input mapping with the native frame and WinUI toolbar.
 
 ## Saved windowed viewer policy (gfa.5)
 
@@ -604,7 +633,7 @@ injected unless `-Snap`).
 | Suite | Evidence |
 | --- | --- |
 | Model (`remote_windows_proxy_test.c`) | Codecs of HIT_TEST / WINDOW_STATE / WINDOW_ICON (round trips, request without code, flag/request/limit/icon-size validation, payload length, control channel only). Host session (`src/backend_win/remote_windows_session.c`) against recorded proxy operations: negotiation (an eh6.5 guest keeps the inventory but selection answers `upgrade_required` without asking the guest); proxy identities and lifetimes (one proxy per SHARED root, duplicates/foreign-session IDs ignored, FAILED keeps the error without a proxy, host unselect destroys at once and never sends a close, NONE+STALE_ID, RESTORE_ALL and session end destroy everything, a proxy that cannot be created undoes the selection); acknowledged geometry (one command in flight, newest request coalesced, stale/unknown serials ignored, application minimum adopted, not during a host size loop but when it ends, BUSY retried by the timer, unanswered commands resent, host minimize reported without resizing, maximize never adopted back, application-initiated sizes followed only when nothing is pending); state feedback (styles/limits/modal-disabled forwarded, first state is a baseline, application maximize/minimize replayed, maximize toggles when the proxy is maximized, icons, titles); modal ownership and Close (disabled root: Close not forwarded, the owned window is brought forward; owned windows closed with their own ID; BUSY brings the dialog forward; one Close in flight; prompt + cancellation keeps the proxy; a later Close is forwarded again; the real close removes it); owned-window moves (root-relative, overlaid on older SURFACES until acknowledged); the hit-test cache (one query per surface, newest point queued, stale serials ignored, radius/near answers, expiry, resize forgets, retries, far points HTNOWHERE); protocol violations. Guest helper (`remote_windows_helper.c`) against a window model: in-place root resize, kept on the private display, application minimum acknowledged, host minimization leaves the source untouched, BUSY when not responding, owned windows moved (size kept when not resizable), menus not geometry targets, stale/foreign IDs refused, Close as SC_CLOSE and BUSY while modal-disabled, hit tests in visible-frame coordinates, WINDOW_STATE only on change with paced limit queries, icons on change, application min/max normalized and reported with a new serial, owned windows not normalized, no proxy messages towards an older host. Six deliberate mutations of these rules (close cancellation, modal refusal, coalescing, stale acks, host minimization, normalization) were each caught. |
-| Native (`remote_windows_proxy_native_test.c`) | The real guest side (helper session, parking, window control, capture engine) in this process against `remote-windows-proxy-test-app.exe` (its own process), over loopback TCP to the real host manager (`src/backend_win/remote_windows_proxy.cpp`), which creates real proxies on this desktop. The fake private display is the right half of the primary work area. Two roots shared at once (standard frame; custom chrome without a system caption); shell entries (unowned, `WS_EX_APPWINDOW`, guest title and icon, per-application AUMID, sources owned by the helper); no host caption or border strip (client top = visible top, client = guest visible frame, the DWM border is drawn transparent; guest marker/title band at the client origin); guest hit testing through the proxy (custom caption, minimize/maximize/close boxes, top edge; standard caption and the application's own maximize button for Snap Layouts; host side border = native resize); acknowledged resize (900x600 reaches the source and the frames), the application minimum adopted and mirrored in WM_GETMINMAXINFO; host maximize fills the work area with the source sized but never maximized, restore, host minimize leaves the source untouched; application maximize/minimize replayed on the proxy; an overflowing menu as an owned non-activating popup outside the root; a modal dialog as an owned framed proxy with the root disabled, host Close refused, the dialog moved by +40,+30 through the host; Close with unsaved changes shows the prompt, cancellation keeps window and proxy; unselect restores exactly without closing; a real Close removes the proxy; stopping the manager (app exit) restores the source; no proxy windows left. `-Snap`: Win+Left snaps a proxy to the left half and the guest follows the snapped size. Runs with shared GPU pools and again with forced CPU frames. |
+| Native (`remote_windows_proxy_native_test.c`) | The real guest side (helper session, parking, window control, capture engine) in this process against `remote-windows-proxy-test-app.exe` (its own process), over loopback TCP to the real host manager (`src/backend_win/remote_windows_proxy.cpp`), which creates real proxies on this desktop. The fake private display is the right half of the primary work area. Two roots shared at once (standard frame; custom chrome without a system caption); shell entries (unowned, `WS_EX_APPWINDOW`, guest title and icon, per-application AUMID, the taskbar badge overlay set on each root's button, sources owned by the helper); no host caption or border strip (client top = visible top, client = guest visible frame, the DWM border is drawn transparent; guest marker/title band at the client origin); guest hit testing through the proxy (custom caption, minimize/maximize/close boxes, top edge; standard caption and the application's own maximize button for Snap Layouts; host side border = native resize); acknowledged resize (900x600 reaches the source and the frames), the application minimum adopted and mirrored in WM_GETMINMAXINFO; host maximize fills the work area with the source sized but never maximized, restore, host minimize leaves the source untouched; application maximize/minimize replayed on the proxy; an overflowing menu as an owned non-activating popup outside the root; a modal dialog as an owned framed proxy with the root disabled, host Close refused, the dialog moved by +40,+30 through the host; Close with unsaved changes shows the prompt, cancellation keeps window and proxy; unselect restores exactly without closing; a real Close removes the proxy; stopping the manager (app exit) restores the source; no proxy windows left. `-Snap`: Win+Left snaps a proxy to the left half and the guest follows the snapped size. Runs with shared GPU pools and again with forced CPU frames. |
 
 Guest check (Windows 11 guest with the eh6.6 helper, branch host so the VM has services 9-11):
 `bin\tests\remote-windows-proxy\remote-windows-proxy-vm-check.exe --vm <runtime-id> --select <title part> [--select ...] [--seconds N] [--cpu] [--log <file>] [--evidence <dir>]`
@@ -613,6 +642,21 @@ and keeps the proxies for interactive qualification (move, resize, Snap, minimiz
 dialogs, Close with unsaved changes). It checks shell entry, frames, no host caption and client =
 guest frame per proxy; Ctrl+C or the timeout ends sharing (the guest restores its windows).
 Exit 2 means the guest helper is older (upgrade required) or not reachable.
+
+# Remote Windows taskbar badge
+
+```powershell
+.\tools\tests\test-remote-windows-badge.ps1
+.\tools\tests\test-remote-windows-badge.ps1 -Evidence C:\path\to\evidence   # badges.bmp
+```
+
+`remote_windows_badge_test.c` checks `src/backend_win/remote_windows_badge.cpp`. Foreground
+choice uses Windows' light-color rule `(5G + 2R + B) > 1024`, including the boundary: black on
+light accents, white on dark ones. Grayscale backgrounds are gray and keep the accent's
+foreground. The host accent and overlay size are read and logged. Rendered icons at 16-64 px are
+round with transparent corners, the exact fill color and the glyph centered in the foreground
+color. Evidence draws six accents, in color and grayscale, at 16-64 px over a light and a dark
+taskbar color.
 
 Proxy rules (see `asb_remote_windows.h`, "Proxy windows", and `remote_windows_proxy.h`): one
 guest pixel per host pixel; the proxy client area is the guest window's visible frame, so the

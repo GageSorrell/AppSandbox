@@ -2,6 +2,8 @@
 #include "vm_agent.h"
 #include "ui.h"
 #include "disk_util.h"   /* ASB_IS_ARM64 */
+#include "api_json.h"
+#include <errno.h>
 #include <stdio.h>
 #include <sddl.h>
 #include <aclapi.h>
@@ -707,6 +709,35 @@ void hcs_destroy_stale(const wchar_t *name)
     pump_sleep(2000);
 }
 
+static ULONGLONG query_run_start(HCS_SYSTEM system)
+{
+    HCS_OPERATION op = pfnCreateOp(NULL, NULL);
+    if (!op) return 0;
+    PWSTR doc = NULL;
+    HRESULT hr = pfnGetProps(system, op, L"{\"PropertyTypes\":[\"Statistics\"]}");
+    if (SUCCEEDED(hr)) hr = pfnWaitOp(op, 1000, &doc);
+
+    ULONGLONG start = 0;
+    ApiJson json;
+    ApiJsonToken tokens[512];
+    if (SUCCEEDED(hr) && doc && api_json_parse(&json, doc, tokens, ARRAYSIZE(tokens))) {
+        int statistics = api_json_field(&json, 0, L"Statistics");
+        int uptime = api_json_field(&json, statistics, L"Uptime100ns");
+        if (uptime >= 0 && tokens[uptime].type == API_JSON_NUMBER &&
+            doc[tokens[uptime].start] >= L'0' && doc[tokens[uptime].start] <= L'9') {
+            wchar_t *end;
+            errno = 0;
+            ULONGLONG value = wcstoull(doc + tokens[uptime].start, &end, 10);
+            ULONGLONG now = GetTickCount64();
+            if (!errno && end == doc + tokens[uptime].end && value && value / 10000 < now)
+                start = now - value / 10000;
+        }
+    }
+    if (doc) LocalFree(doc);
+    pfnCloseOp(op);
+    return start;
+}
+
 /* Try to open an existing HCS compute system by name.
    If found and running, populates instance->handle and returns TRUE.
    If not found or not running, returns FALSE. */
@@ -752,6 +783,17 @@ BOOL hcs_try_open_vm(VmInstance *instance)
     if (is_running) {
         instance->handle = sys;
         instance->running = TRUE;
+        if (!instance->is_template && _wcsicmp(instance->os_type, L"Windows") == 0) {
+            static const GUID empty = {0};
+            if (!memcmp(&instance->runtime_id, &empty, sizeof(empty)) ||
+                memcmp(&instance->desktop_run_id, &instance->runtime_id, sizeof(GUID))) {
+                instance->desktop_run_start_ms = 0;
+                instance->desktop_gpu_pv = ASB_DESKTOP_GPU_UNKNOWN;
+            }
+            instance->desktop_run_id = instance->runtime_id;
+            if (!instance->desktop_run_start_ms || instance->desktop_run_start_ms > GetTickCount64())
+                instance->desktop_run_start_ms = query_run_start(sys);
+        }
         ui_log(L"hcs_try_open: \"%s\" is running, reconnected.", instance->name);
         if (instance->runtime_id.Data1 != 0)
             ui_log(L"hcs_try_open: RuntimeId: %08lx-%04x-%04x-...",
@@ -838,6 +880,38 @@ static BOOL hcs_nested_virt_supported(void)
     return g_nested_virt == 1;
 }
 
+BOOL hcs_guest_update_applies(const VmConfig *config)
+{
+    return !config->is_template && !_wcsicmp(config->os_type, L"Windows");
+}
+
+BOOL hcs_guest_update_dirs(wchar_t resources[MAX_PATH], wchar_t drivers[MAX_PATH])
+{
+    wchar_t exe[MAX_PATH], *slash;
+    DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH), a, b;
+    if (n == 0 || n >= MAX_PATH) return FALSE;
+    slash = wcsrchr(exe, L'\\');
+    if (!slash) return FALSE;
+    *slash = L'\0';
+    swprintf_s(resources, MAX_PATH, L"%s\\resources", exe);
+    swprintf_s(drivers, MAX_PATH, L"%s\\drivers", exe);
+    a = GetFileAttributesW(resources);
+    b = GetFileAttributesW(drivers);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) &&
+           b != INVALID_FILE_ATTRIBUTES && (b & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+/* Per-run Guest Add-on update state; the shares exist only if this run added them. */
+static void reset_guest_update(const VmConfig *config, VmInstance *instance)
+{
+    wchar_t resources[MAX_PATH], drivers[MAX_PATH];
+    instance->guest_update_shared = hcs_guest_update_applies(config) && hcs_guest_update_dirs(resources, drivers);
+    InterlockedExchange(&instance->guest_update_state, HCS_GUEST_UPDATE_NONE);
+    instance->guest_package[0] = '\0';
+    instance->guest_update_target[0] = '\0';
+    instance->guest_update_message[0] = '\0';
+}
+
 BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
                        wchar_t *json_out, size_t json_out_chars)
 {
@@ -855,7 +929,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
     wchar_t guest_state_section[1024];
     wchar_t video_section[2048];
     wchar_t comports_section[512];
-    wchar_t plan9_section[5120];
+    wchar_t plan9_section[8256];   /* holds the whole shares[] list below */
     wchar_t service_table[4096];
     wchar_t vmgs_path[MAX_PATH];
     wchar_t vmrs_path[MAX_PATH];
@@ -1012,10 +1086,10 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
     }
 #endif
 
-    /* Plan9 shares — GPU driver directories for agent p9copy.
-       Skip for template VMs (no GPU assigned during template creation). */
+    /* Plan9 shares for agent p9copy: GPU driver directories (skipped for template VMs,
+       which have no GPU), and the Guest Add-on update folders for Windows VMs. */
     plan9_section[0] = L'\0';
-    if (config->gpu_mode == GPU_DEFAULT && !config->is_template) {
+    {
         wchar_t esc_buf[MAX_PATH * 2];
         wchar_t shares[8192];
         int share_count = 0;
@@ -1024,7 +1098,8 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
         shares[0] = L'\0';
 
         /* Add a Plan9 share for each GPU driver directory */
-        for (i = 0; i < config->gpu_shares.count; i++) {
+        for (i = 0; config->gpu_mode == GPU_DEFAULT && !config->is_template &&
+                    i < config->gpu_shares.count; i++) {
             const GpuDriverShare *ds = &config->gpu_shares.shares[i];
             char share_name_a[128];
             wchar_t name_esc[256];
@@ -1052,8 +1127,24 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
             ui_log(L"Plan9 share: %s -> %s", ds->share_name, ds->host_path);
         }
 
+        /* Read-only Guest Add-on update sources (tools/agent/guest_update.h). */
+        {
+            wchar_t dirs[2][MAX_PATH];
+            const wchar_t *names[2] = { HCS_GUEST_UPDATE_SHARE_RESOURCES, HCS_GUEST_UPDATE_SHARE_DRIVERS };
+            if (hcs_guest_update_applies(config) && hcs_guest_update_dirs(dirs[0], dirs[1])) {
+                for (i = 0; i < 2; i++) {
+                    if (pfnGrantAccess) pfnGrantAccess(config->name, dirs[i]);
+                    escape_json_path(dirs[i], esc_buf, MAX_PATH * 2);
+                    swprintf_s(shares + wcslen(shares), ARRAYSIZE(shares) - wcslen(shares),
+                        L"%s{\"Name\":\"%s\",\"AccessName\":\"%s\",\"Path\":\"%s\",\"Port\":50001,\"Flags\":1}",
+                        share_count > 0 ? L"," : L"", names[i], names[i], esc_buf);
+                    share_count++;
+                }
+            }
+        }
+
         if (share_count > 0) {
-            swprintf_s(plan9_section, 5120,
+            swprintf_s(plan9_section, ARRAYSIZE(plan9_section),
                 L",\"Plan9\":{\"Shares\":[%s]}", shares);
         }
     }
@@ -1227,6 +1318,7 @@ HRESULT hcs_create_vm(const VmConfig *config, VmInstance *instance)
         wcscpy_s(instance->admin_user, 128, config->admin_user);
         instance->ssh_enabled = config->ssh_enabled;
         memcpy(&instance->gpu_shares, &config->gpu_shares, sizeof(GpuDriverShareList));
+        reset_guest_update(config, instance);
         instance->running = FALSE;
 
         /* Register callback after create, before start */
@@ -1320,6 +1412,7 @@ HRESULT hcs_create_vm_with_endpoint(const VmConfig *config, const wchar_t *endpo
         wcscpy_s(instance->admin_user, 128, config->admin_user);
         instance->ssh_enabled = config->ssh_enabled;
         memcpy(&instance->gpu_shares, &config->gpu_shares, sizeof(GpuDriverShareList));
+        reset_guest_update(config, instance);
         instance->running = FALSE;
 
         /* Register callback after create, before start */
@@ -1405,6 +1498,7 @@ HRESULT hcs_start_vm(VmInstance *instance)
     op = pfnCreateOp(NULL, NULL);
     if (!op) return E_OUTOFMEMORY;
 
+    ULONGLONG started_at = GetTickCount64();
     hr = pfnStart(instance->handle, op, NULL);
     hr = hcs_exec_and_wait(hr, op);
 
@@ -1412,12 +1506,17 @@ HRESULT hcs_start_vm(VmInstance *instance)
         instance->running = TRUE;
 
         /* Cache RuntimeId for AF_HYPERV agent connections */
+        ZeroMemory(&instance->runtime_id, sizeof(instance->runtime_id));
         cache_runtime_id(instance);
 
         /* Apply GPU-PV after start (Create → Start → ModifyGpu).
            Skip for template VMs (no GPU during template creation). */
-        if (instance->gpu_mode != GPU_NONE && !instance->is_template)
-            hcs_apply_gpu(instance);
+        instance->desktop_run_start_ms = started_at;
+        instance->desktop_run_id = instance->runtime_id;
+        instance->desktop_gpu_pv = ASB_DESKTOP_GPU_OFF;
+        if (instance->gpu_mode != GPU_NONE && !instance->is_template &&
+            SUCCEEDED(hcs_apply_gpu(instance)))
+            instance->desktop_gpu_pv = ASB_DESKTOP_GPU_ON;
     }
 
     return hr;

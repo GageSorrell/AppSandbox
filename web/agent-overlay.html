@@ -8,8 +8,9 @@ html,body { margin:0; width:100%; height:100%; overflow:hidden; background:trans
   pointer-events:none; user-select:none; font-family:'Segoe UI',sans-serif; font-size:13px; }
 #cursor { position:absolute; display:none; color:var(--accent); pointer-events:none; opacity:1; }
 #cursor.paused { color:var(--warning); }
-#cursor svg { width:25px; height:34px; filter:drop-shadow(1px 2px 1px #0009); }
-#label { position:absolute; left:25px; top:3px; border:1px solid var(--ctrl-border); border-radius:var(--radius);
+#cursor svg { display:block; width:13px; height:19px; overflow:visible; filter:drop-shadow(1px 1px 1px #0005); }
+#cursor-body { fill:currentColor; stroke:#000; stroke-opacity:0.85; stroke-width:var(--cursor-outline,2px); }
+#label { position:absolute; left:16px; top:4px; border:1px solid var(--ctrl-border); border-radius:var(--radius);
   padding:2px 6px; max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
   background:var(--ctrl-bg); font-size:11px; font-weight:600; line-height:15px; color:var(--text); }
 #menu { display:none; position:absolute; box-sizing:border-box; right:16px; top:16px;
@@ -46,23 +47,16 @@ button { box-sizing:border-box; height:26px; padding:4px 12px; border:1px solid 
 #exit-fullscreen .fluent { display:none; font:16px 'Segoe Fluent Icons'; }
 .windows-controls #exit-fullscreen svg { display:none; }
 .windows-controls #exit-fullscreen .fluent { display:inline; }
-#viewer-menu button[hidden] { display:none; }
 #fullscreen-controls svg { position:absolute; inset:0; margin:auto; width:16px; height:16px; display:block; }
 #fullscreen-controls .hovered { background:#444e; border-color:#ffffff70; }
-#viewer-menu { display:none; position:absolute; left:calc(50% - 40px); top:52px; width:250px;
-  max-width:calc(50% - 30px); padding:5px; box-sizing:border-box; border:1px solid #ffffff38;
-  border-radius:6px; background:#252525f5; box-shadow:0 3px 12px #0006; color:var(--text); }
-#viewer-menu button { display:block; width:100%; height:29px; padding:4px 8px 4px 25px;
-  position:relative; text-align:left; border:0; background:transparent; white-space:nowrap; }
-#viewer-menu button::before { position:absolute; left:7px; content:''; }
-#viewer-menu button.checked::before { content:'\2713'; }
-#viewer-menu button.hovered { background:#ffffff16; }
-#viewer-menu button:disabled { opacity:0.4; }
 @media(max-width:340px) { #buttons { flex-direction:column; } #stop { width:100%; } }
 </style></head><body inert>
-<div id="cursor" aria-hidden="true"><svg viewBox="0 0 25 34"><path
-d="M2 2 L2 26 L8 21 L13 32 L18 30 L13 19 L22 18 Z"
-fill="currentColor" stroke="white" stroke-width="1.5" stroke-linejoin="round"/></svg>
+<!-- Windows 11 arrow pointer (aero_arrow.cur), traced at 1x with the hotspot at 0,0. The body takes the agent
+tint and keeps the system pointer's 1-device-pixel dark outline, drawn inside the shape via the clip. Keep the
+path to absolute M/L/Z commands in CSS pixels: the macOS overlay parses it to build its hit/visibility mask. -->
+<div id="cursor" aria-hidden="true"><svg viewBox="0 0 13 19"><defs><clipPath id="cursor-clip"><path
+id="cursor-shape" d="M0 0 L12.25 12 L12 12.25 L6.75 12.25 L9 17.25 L8.75 17.5 L8 17.75 L7 18.25 L6.25 18.5 L4 13.25 L0 17 Z"
+/></clipPath></defs><use id="cursor-body" href="#cursor-shape" clip-path="url(#cursor-clip)"/></svg>
 <span id="label">API</span></div>
 <div id="menu"><div id="identity"></div><div id="model"></div>
 <div id="purpose-label">What the agent is doing:</div><div id="purpose"></div>
@@ -75,19 +69,18 @@ fill="currentColor" stroke="white" stroke-width="1.5" stroke-linejoin="round"/><
 <button id="viewer-options" tabindex="-1" aria-label="Viewer options"><svg viewBox="0 0 16 16" aria-hidden="true">
 <path d="M3 4H13M3 8H13M3 12H13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
 </svg></button></div>
-<div id="viewer-menu"><button data-option="5" hidden disabled tabindex="-1">Pin fullscreen controls</button>
-<button data-option="0" disabled tabindex="-1">Send Ctrl+Alt+Del</button>
-<button data-option="1" disabled tabindex="-1">Match window size</button>
-<button data-option="2" disabled tabindex="-1">Share clipboard</button>
-<button data-option="3" disabled tabindex="-1">Transmit Keyboard Hotkeys</button>
-<button data-option="4" disabled tabindex="-1">Mute audio</button></div>
 <script>
 const cursor=document.getElementById('cursor'), take=document.getElementById('take');
 const menu=document.getElementById('menu'), stop=document.getElementById('stop');
 const glow=document.getElementById('fullscreen-glow'), exit=document.getElementById('exit-fullscreen');
 const controls=document.getElementById('fullscreen-controls'), options=document.getElementById('viewer-options');
-const viewerMenu=document.getElementById('viewer-menu'), viewerItems=Array.from(viewerMenu.querySelectorAll('button'));
 let pressed=null, fadeTimer=0;
+// Match the system pointer's outline: one device pixel at low scales, half a CSS pixel (the 128px frame's weight) once
+// that is wider. Doubled because the clip hides the outer half of the stroke.
+function cursorOutline() {
+  cursor.style.setProperty('--cursor-outline',2*Math.max(1/(window.devicePixelRatio||1),0.5)+'px');
+}
+cursorOutline(); window.addEventListener('resize',cursorOutline);
 let fullscreen=false, exitVisible=false, dwellTimer=0, windowsControls=false, pinned=false, layoutRevision=0;
 function showExit(visible) {
   visible=fullscreen && (pinned || visible);
@@ -96,7 +89,7 @@ function showExit(visible) {
   exitVisible=visible;
   glow.style.display=showGlow;
   controls.style.display=exitVisible?'block':'none';
-  if(!exitVisible) { viewerMenu.style.display='none'; clearInput(); }
+  if(!exitVisible) clearInput();
   layout();
 }
 function cancelDwell() { clearTimeout(dwellTimer); dwellTimer=0; }
@@ -130,7 +123,6 @@ function clearInput() {
   stop.classList.remove('hovered');
   exit.classList.remove('hovered');
   options.classList.remove('hovered');
-  for(const item of viewerItems) item.classList.remove('hovered');
 }
 function contains(element,x,y) {
   const r=element.getBoundingClientRect();
@@ -138,16 +130,10 @@ function contains(element,x,y) {
 }
 function activate(button) {
   if(button===options) {
+    // The host opens its native Power/View menu at this button.
     if(!fullscreen || !exitVisible) return;
-    const opening=viewerMenu.style.display!=='block';
-    viewerMenu.style.display=opening?'block':'none';
-    if(opening) window.chrome.webview.postMessage('viewer_options');
-    clearInput(); layout(); return;
-  }
-  if(viewerItems.includes(button)) {
-    if(button.disabled || viewerMenu.style.display!=='block') return;
-    window.chrome.webview.postMessage('viewer_option:'+button.dataset.option);
-    viewerMenu.style.display='none'; clearInput(); layout(); return;
+    window.chrome.webview.postMessage('viewer_options');
+    clearInput(); return;
   }
   if(button===exit) {
     if(!fullscreen || !exitVisible) return;
@@ -166,22 +152,19 @@ function receiveInput(s) {
     clearInput();
     if(s.kind==='cancel') {
       layoutRevision=s.layoutRevision ?? layoutRevision;
-      viewerMenu.style.display='none'; cancelDwell(); showExit(false); layout();
+      cancelDwell(); showExit(false); layout();
     }
     return;
   }
   if(!['move','down','up','wheel','hwheel'].includes(s.kind)) return;
   const onControls=exitVisible && contains(controls,s.x,s.y);
-  const onOptions=viewerMenu.style.display==='block' && contains(viewerMenu,s.x,s.y);
-  if(!onControls && !onOptions && (menu.style.display!=='block' || !contains(menu,s.x,s.y))) { clearInput(); return; }
+  if(!onControls && (menu.style.display!=='block' || !contains(menu,s.x,s.y))) { clearInput(); return; }
   const target=onControls?(contains(exit,s.x,s.y)?exit:contains(options,s.x,s.y)?options:null):
-    onOptions?viewerItems.find(item=>!item.disabled && contains(item,s.x,s.y)):
     contains(take,s.x,s.y)?take:contains(stop,s.x,s.y)?stop:null;
   take.classList.toggle('hovered',target===take);
   stop.classList.toggle('hovered',target===stop);
   exit.classList.toggle('hovered',target===exit);
   options.classList.toggle('hovered',target===options);
-  for(const item of viewerItems) item.classList.toggle('hovered',target===item);
   if(s.kind==='down' && s.button===0) pressed=target;
   else if(s.kind==='up' && s.button===0) {
     const original=pressed;
@@ -201,7 +184,7 @@ for(const type of ['pointerdown','pointerup','pointermove','pointercancel','mous
 }
 function layout() {
   const m=menu.getBoundingClientRect();
-  const f=exitVisible?exit.getBoundingClientRect():new DOMRect(), o=viewerMenu.getBoundingClientRect();
+  const f=exitVisible?exit.getBoundingClientRect():new DOMRect();
   const b=exitVisible?options.getBoundingClientRect():new DOMRect();
   const c=cursor.getBoundingClientRect(), l=document.getElementById('label').getBoundingClientRect();
   window.chrome.webview.postMessage('layout:'+JSON.stringify({x:Math.round(m.x),y:Math.round(m.y),
@@ -210,32 +193,21 @@ function layout() {
     label:{x:l.x,y:l.y,width:l.width,height:l.height},
     fx:Math.round(f.x),fy:Math.round(f.y),fw:Math.round(f.width),fh:Math.round(f.height),
     bx:Math.round(b.x),by:Math.round(b.y),bw:Math.round(b.width),bh:Math.round(b.height),
-    ox:Math.round(o.x),oy:Math.round(o.y),ow:Math.round(o.width),oh:Math.round(o.height),
     fullscreen,exitVisible,layoutRevision}));
 }
 new ResizeObserver(layout).observe(menu);
 window.addEventListener('resize',()=>{
-  cancelDwell(); viewerMenu.style.display='none'; clearInput(); showExit(false); layout();
+  cancelDwell(); clearInput(); showExit(false); layout();
 });
 window.chrome.webview.addEventListener('message', e => {
   const s=e.data;
-  if(s.type==='viewer_options') {
-    for(const item of viewerItems) {
-      const i=Number(item.dataset.option);
-      item.disabled=!(s.enabled&(1<<i)); item.classList.toggle('checked',!!(s.checked&(1<<i)));
-    }
-    return;
-  }
   if(s.type==='fullscreen_pointer') { fullscreenPointer(s); return; }
   if(s.type==='input') { receiveInput(s); return; }
   if(s.type==='pointer_activity') { pointerActivity(); return; }
-  if(s.windowsControls===true) {
-    windowsControls=true; document.body.classList.add('windows-controls');
-    viewerItems.find(item=>item.dataset.option==='5').hidden=false;
-  }
+  if(s.windowsControls===true) { windowsControls=true; document.body.classList.add('windows-controls'); }
   if(s.layoutRevision!==undefined && s.layoutRevision!==layoutRevision) {
     layoutRevision=s.layoutRevision;
-    cancelDwell(); viewerMenu.style.display='none'; clearInput(); showExit(false);
+    cancelDwell(); clearInput(); showExit(false);
   }
   const nextPinned=windowsControls && !!s.fullscreenPinned;
   if(pinned!==nextPinned) { pinned=nextPinned; cancelDwell(); showExit(false); }

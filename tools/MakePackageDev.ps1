@@ -36,6 +36,7 @@ if ($BuildVdd -and $NoBuildVdd) {
 }
 $shouldBuildVdd = $BuildVdd -or -not $NoBuildVdd
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+. (Join-Path $PSScriptRoot 'WinUIRuntimeFiles.ps1')
 $baseArchive = (Resolve-Path -LiteralPath $BaseZip).Path
 $outputZip = Join-Path $repo 'AppSandbox-port-win-x64.zip'
 if ($baseArchive -eq $outputZip) {
@@ -91,7 +92,7 @@ function Invoke-DevBuild([string]$Project, [switch]$HostProject) {
     if ($HostProject) {
         # Stage release resources and the web UI ourselves, rather than using the
         # project's legacy release\resources post-build copy commands.
-        $buildArguments += '/p:PostBuildEventUseInBuild=false'
+        $buildArguments += '/restore', '/p:PostBuildEventUseInBuild=false'
     }
     & $MSBuildPath @buildArguments
     if ($LASTEXITCODE -ne 0) {
@@ -246,9 +247,13 @@ try {
 
     Invoke-DevBuild 'AppSandboxCore.vcxproj' -HostProject
     Invoke-DevBuild 'AppSandbox.vcxproj' -HostProject
-    foreach ($name in @('AppSandbox.exe', 'appsandbox_core.dll')) {
+    # The Remote Windows drag broker must match the host build and sit beside AppSandbox.exe;
+    # older base release ZIPs do not contain it at all.
+    Invoke-DevBuild 'AppSandboxDrag.vcxproj' -HostProject
+    foreach ($name in @('AppSandbox.exe', 'appsandbox_core.dll', 'AppSandboxDrag.exe')) {
         Copy-Item -LiteralPath (Join-Path $repo "bin\Release\$name") -Destination $stage -Force
     }
+    Copy-AppSandboxWinUIRuntimeFiles (Get-AppSandboxWinUIRuntimeFiles (Join-Path $repo 'bin\Release')) $stage
     # Replace the UI folder so removed upstream assets cannot remain in the bundle.
     Remove-Item -LiteralPath (Join-Path $stage 'web') -Recurse -Force
     Copy-Item -LiteralPath (Join-Path $repo 'web') -Destination $stage -Recurse

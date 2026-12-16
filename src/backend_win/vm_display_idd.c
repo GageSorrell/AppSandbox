@@ -55,6 +55,9 @@
 #include "resource.h"
 #include "gpu_broker.h"
 #include "agent_overlay.h"
+#include "viewer_chrome.h"
+#include "winui_host.h"
+#include "app_logo.h"
 #include "asb_events.h"
 #include "headless_vm.h"
 
@@ -112,6 +115,7 @@ static const GUID INPUT_SERVICE_GUID =
 #define WM_IDD_CURSOR_CHANGED   (WM_USER + 103)
 #define WM_IDD_DISPLAY_SIZE     (WM_USER + 104)
 #define WM_IDD_TAKE_CONTROL     (WM_USER + 105)
+#define WM_IDD_SWITCH_FOCUS     (WM_APP + 112)
 #define WM_IDD_CLIPBOARD_READY  (WM_USER + 106)
 #define WM_IDD_FULLSCREEN       (WM_USER + 107)
 #define WM_IDD_VIEWER_OPTIONS   (WM_USER + 108)
@@ -161,6 +165,9 @@ typedef struct FrameHeader {
 
 #define CURSOR_MAGIC        0x52435341  /* "ASCR" little-endian */
 #define MAX_CURSOR_SIZE     (256 * 256 * 4 * 2)  /* 2x for MASKED_COLOR double-height */
+/* After the pointer enters the viewer, the guest cursor is first moved under it and the
+   viewer waits this long for the guest's cursor report before capturing a hidden cursor. */
+#define IDD_RELATIVE_SETTLE_MS 150
 
 typedef struct CursorHeader {
     UINT32 magic;
@@ -309,6 +316,11 @@ struct VmDisplayIdd {
     LONG           agent_waiting, agent_finished;
     BOOL           mouse_in;        /* TRUE while cursor is inside the render area */
     BOOL           tracking;        /* TrackMouseEvent active */
+    /* The guest reports its cursor hidden whenever it is on another guest monitor, e.g. the
+       Remote Windows private display after a shared window was used. Relative capture is
+       only valid once an absolute move has put the guest cursor back on this display. */
+    BOOL           pointer_placed;  /* guest cursor moved under the pointer since it entered */
+    ULONGLONG      relative_after;  /* earliest tick a hidden cursor may be captured */
 
     /* Keyboard hotkey handling */
     wchar_t        vhdx_path[MAX_PATH]; /* copy of vm->vhdx_path for settings file */
@@ -330,6 +342,10 @@ struct VmDisplayIdd {
     HWND           log_hwnd;        /* top-level log window */
     HWND           log_list_hwnd;   /* listbox inside log window */
     HWND           render_hwnd;     /* child window for D3D11 rendering */
+    ViewerChrome  *chrome;
+    BOOL            chrome_focused;
+    BOOL            chrome_shortcut_down;
+    UINT            chrome_modifiers;
 
     /* Clipboard and audio: the VM's shared integration services (vm_integration.c) */
     VmIntegration   *integration;
@@ -354,9 +370,11 @@ static void d3d_refresh_gpu(VmDisplayIdd *d);
 static void idd_request_render(VmDisplayIdd *d, BOOL resize);
 static void idd_update_relative_mouse(VmDisplayIdd *d);
 static void idd_resume_absolute_mouse(VmDisplayIdd *d, const InputPacket *reply);
+static void idd_switch_focus(VmDisplayIdd *d);
 static void idd_poll_mouse_position(VmDisplayIdd *d);
 static BOOL idd_send_size_request(VmDisplayIdd *d, SOCKET s);
 static void idd_update_display_size(VmDisplayIdd *d, BOOL follow);
+static void idd_enable_dark_menus(HWND hwnd);
 
 /* ---- Window class ---- */
 
@@ -364,16 +382,15 @@ static const wchar_t *IDD_DISPLAY_CLASS = L"AppSandboxIddDisplay";
 static const wchar_t *IDD_RENDER_CLASS  = L"AppSandboxIddRender";
 static const wchar_t *IDD_LOG_CLASS     = L"AppSandboxIddLog";
 
-/* System menu command IDs — must be < 0xF000 and have low 4 bits clear */
-#define IDM_AUDIO_MUTE     0x1000
-#define IDM_XMIT_HOTKEYS   0x1010
-#define IDM_SHOW_LOG       0x1020
-#define IDM_MATCH_WINDOW   0x1030
-#define IDM_SHARE_CLIPBOARD 0x1040
-#define IDM_AUTO_DISPLAYS  0x1050
-#define IDM_SEND_SAS       0x1060
-#define IDM_FULLSCREEN     0x1070
-static const UINT g_viewer_commands[]={IDM_SEND_SAS,IDM_MATCH_WINDOW,IDM_SHARE_CLIPBOARD,IDM_XMIT_HOTKEYS,IDM_AUDIO_MUTE};
+/* Power / View menu commands (AppSandbox-kco.2). The window menu is stock; these IDs only reach
+   idd_command from the title-bar menus and the fullscreen Viewer options menu. */
+enum {
+    IDM_SEND_SAS = 0x1000, IDM_POWER_SHUTDOWN, IDM_POWER_STOP, IDM_CLOSE_WINDOW,
+    IDM_MODE_RESIZE_GUEST, IDM_MODE_RESIZE_WINDOW, IDM_MODE_FIXED, IDM_SCALE_TO_FIT, IDM_RESIZE_HINT,
+    IDM_FULLSCREEN, IDM_PIN_CONTROLS,
+    IDM_SHARE_CLIPBOARD, IDM_XMIT_HOTKEYS, IDM_AUDIO_MUTE, IDM_AUTO_DISPLAYS,
+    IDM_SHOW_LOG
+};
 static BOOL g_idd_class_registered;
 static WNDPROC g_orig_listbox_proc;
 static SRWLOCK g_mouse_capture_lock = SRWLOCK_INIT;
@@ -482,10 +499,13 @@ static LRESULT CALLBACK idd_render_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         SendMessageW(GetParent(hwnd), WM_IDD_FRAME_READY, 0, 0);
         return 0;
     }
+    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN:
+        if (GetFocus() != hwnd) SetFocus(hwnd);
+        return SendMessageW(GetParent(hwnd), msg, wp, lp);
     case WM_MOUSEMOVE:
-    case WM_LBUTTONDOWN: case WM_LBUTTONUP:
-    case WM_RBUTTONDOWN: case WM_RBUTTONUP:
-    case WM_MBUTTONDOWN: case WM_MBUTTONUP:
+    case WM_LBUTTONUP:
+    case WM_RBUTTONUP:
+    case WM_MBUTTONUP:
     case WM_MOUSEWHEEL:
     case WM_MOUSELEAVE:
     case WM_KEYDOWN: case WM_KEYUP:
@@ -627,16 +647,44 @@ static void idd_cancel_mouse_sync(VmDisplayIdd *d)
                   d->guest_cursor ? d->guest_cursor : LoadCursorW(NULL, IDC_ARROW));
 }
 
+static BOOL idd_guest_focused(VmDisplayIdd *d)
+{
+    HWND focus = GetFocus();
+    if (viewer_chrome_has_focus(d->chrome)) return FALSE;
+    return focus == d->hwnd || (d->render_hwnd &&
+        (focus == d->render_hwnd || IsChild(d->render_hwnd, focus)));
+}
+
+static BOOL idd_chrome_shortcut(VmDisplayIdd *d, UINT key, BOOL up)
+{
+    if (key != VK_F6 || !d->chrome) return FALSE;
+    if (up) {
+        BOOL consumed = d->chrome_shortcut_down;
+        d->chrome_shortcut_down = FALSE;
+        return consumed;
+    }
+    if (d->chrome_shortcut_down) return TRUE;
+    if (d->fullscreen || d->fullscreen_entry_active || d->stop ||
+        GetForegroundWindow() != d->hwnd ||
+        (!(d->chrome_modifiers & 3) && !(GetKeyState(VK_CONTROL) & 0x8000)) ||
+        (!(d->chrome_modifiers & 12) && !(GetKeyState(VK_SHIFT) & 0x8000)))
+        return FALSE;
+    d->chrome_shortcut_down = TRUE;
+    PostMessageW(d->hwnd, WM_IDD_SWITCH_FOCUS, 0, 0);
+    return TRUE;
+}
+
 static void idd_update_relative_mouse(VmDisplayIdd *d)
 {
     POINT pt = {0};
     BOOL active = !d->stop && d->frame_connected && d->agent_control!=ASB_CONTROL_AGENT &&
                    d->mouse_version >= INPUT_MOUSE_VERSION &&
                    d->input_socket != INVALID_SOCKET && d->input_focused &&
-                   !d->input_menu_active && !d->input_sizing && !d->fullscreen_entry_active &&
+                   !d->input_menu_active && idd_guest_focused(d) && !d->input_sizing && !d->fullscreen_entry_active &&
                    GetForegroundWindow() == d->hwnd && !IsIconic(d->hwnd) &&
                    GetCursorPos(&pt) && WindowFromPoint(pt) == d->render_hwnd;
-    BOOL capture = active && !d->cursor_visible;
+    BOOL capture = active && !d->cursor_visible && d->pointer_placed &&
+                   GetTickCount64() >= d->relative_after;
     BOOL sync_absolute = FALSE;
     if (!active || capture) idd_cancel_mouse_sync(d);
     AcquireSRWLockExclusive(&g_mouse_capture_lock);
@@ -835,7 +883,14 @@ static LRESULT CALLBACK idd_ll_keyboard_proc(int code, WPARAM wp, LPARAM lp)
         const KBDLLHOOKSTRUCT *k = (const KBDLLHOOKSTRUCT *)lp;
         BOOL up = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
         BOOL ext = (k->flags & LLKHF_EXTENDED) != 0;
-        BOOL focused = !d->fullscreen_entry_active && d->input_focused && GetForegroundWindow() == d->hwnd;
+        /* Transmit mode can consume modifiers before this STA receives key messages. */
+        UINT bit = k->vkCode == VK_LCONTROL ? 1 : k->vkCode == VK_RCONTROL ? 2 :
+            k->vkCode == VK_LSHIFT ? 4 : k->vkCode == VK_RSHIFT ? 8 : 0;
+        if (up) d->chrome_modifiers &= ~bit;
+        else d->chrome_modifiers |= bit;
+        if (idd_chrome_shortcut(d, k->vkCode, up)) return 1;
+        BOOL focused = !d->fullscreen_entry_active && d->input_focused &&
+            GetForegroundWindow() == d->hwnd && idd_guest_focused(d);
         if (d->keyboard_version != INPUT_KEYBOARD_VERSION) {
             if (focused && d->transmit_hotkeys) {
                 idd_forward_key(d, k->vkCode, k->scanCode, ext, up);
@@ -897,6 +952,7 @@ static void idd_install_kbd_hook(VmDisplayIdd *d)
 
 static void idd_remove_kbd_hook(VmDisplayIdd *d)
 {
+    d->chrome_modifiers = 0;
     if (d->kbd_hook) {
         UnhookWindowsHookEx(d->kbd_hook);
         d->kbd_hook = NULL;
@@ -967,16 +1023,18 @@ static void window_to_vm_coords(HWND hwnd, int wx, int wy,
     }
 }
 
-static void send_mouse_move(VmDisplayIdd *d, int x, int y, UINT frame_size)
+static BOOL send_mouse_move(VmDisplayIdd *d, int x, int y, UINT frame_size)
 {
     UINT width = LOWORD(frame_size), height = HIWORD(frame_size);
     UINT vx, vy;
-    if (!width || !height) return;
+    BOOL sent;
+    if (!width || !height) return FALSE;
     AcquireSRWLockExclusive(&d->input_lock);
     BOOL normalized = d->mouse_version >= INPUT_MOUSE_NORMALIZED_VERSION;
     window_to_vm_coords(d->render_hwnd, x, y, width, height, normalized, &vx, &vy);
-    send_input_locked(d, INPUT_MOUSE_MOVE, vx, vy, normalized ? INPUT_MOUSE_NORMALIZED : 0);
+    sent = send_input_locked(d, INPUT_MOUSE_MOVE, vx, vy, normalized ? INPUT_MOUSE_NORMALIZED : 0);
     ReleaseSRWLockExclusive(&d->input_lock);
+    return sent;
 }
 
 static void idd_resume_absolute_mouse(VmDisplayIdd *d, const InputPacket *reply)
@@ -1021,15 +1079,52 @@ static void idd_resume_absolute_mouse(VmDisplayIdd *d, const InputPacket *reply)
     SetCursor(d->guest_cursor ? d->guest_cursor : LoadCursorW(NULL, IDC_ARROW));
 }
 
+static ViewerChromeAgent idd_chrome_agent(const AsbInputStatus *status)
+{
+    ViewerChromeAgent agent = {
+        status->work_id,
+        !!(status->flags & ASB_STATUS_AGENT_HAS_CONTROL),
+        !!(status->flags & ASB_STATUS_AGENT_WAITING),
+        !!(status->flags & ASB_STATUS_AGENT_FINISHED),
+        !!(status->flags & (ASB_STATUS_AGENT_HAS_CONTROL | ASB_STATUS_USER_HAS_CONTROL)),
+        status->identity, status->vendor, status->model, status->purpose
+    };
+    return agent;
+}
+
+static void idd_switch_focus(VmDisplayIdd *d)
+{
+    if (d->fullscreen || !d->chrome) return;
+    if (viewer_chrome_has_focus(d->chrome)) {
+        viewer_chrome_dismiss_flyouts(d->chrome);
+        if (d->render_hwnd) SetFocus(d->render_hwnd);
+    } else {
+        idd_flush_held_keys(d);
+        idd_flush_mouse_buttons(d);
+        if (viewer_chrome_focus(d->chrome)) d->chrome_focused = TRUE;
+    }
+    idd_update_relative_mouse(d);
+}
+
 static void idd_poll_mouse_position(VmDisplayIdd *d)
 {
     InputPacket position_reply={0},packet;
     BOOL received=FALSE,changed=FALSE;
+    BOOL chrome_focused = viewer_chrome_has_focus(d->chrome);
+    if (d->chrome_focused != chrome_focused) {
+        d->chrome_focused = chrome_focused;
+        if (chrome_focused) {
+            idd_flush_held_keys(d);
+            idd_flush_mouse_buttons(d);
+        }
+        idd_update_relative_mouse(d);
+    }
     ULONGLONG now=GetTickCount64();
     if (d->mouse_sync_pending) idd_update_relative_mouse(d);
     AcquireSRWLockExclusive(&d->input_lock);
     AsbInputStatus status;
     asb_input_status(d->input,&status);
+    ViewerChromeAgent agent = idd_chrome_agent(&status);
     LONG state=status.flags&ASB_STATUS_AGENT_HAS_CONTROL?ASB_CONTROL_AGENT:
         status.flags&ASB_STATUS_USER_PAUSED?ASB_CONTROL_USER:ASB_CONTROL_AVAILABLE;
     LONG waiting=!!(status.flags&ASB_STATUS_AGENT_WAITING);
@@ -1049,12 +1144,15 @@ static void idd_poll_mouse_position(VmDisplayIdd *d)
             position_reply=packet;received=TRUE;
         }
     }
-    if (d->pending_agent_command && d->input) {
-        asb_input_control(d->input,d->pending_agent_command,d->pending_agent_work);
-        d->pending_agent_command=0;
+    if (d->pending_agent_command) {
+        if (viewer_agent_command_allowed(&agent, d->pending_agent_command, d->pending_agent_work))
+            asb_input_control(d->input, d->pending_agent_command, d->pending_agent_work);
+        d->pending_agent_command = 0;
     }
     BOOL disconnected=d->input_socket==INVALID_SOCKET;
     ReleaseSRWLockExclusive(&d->input_lock);
+    viewer_chrome_set_agent(d->chrome, &agent);
+    viewer_chrome_set_fullscreen_available(d->chrome, agent_overlay_is_ready(d->agent_overlay));
     if (disconnected) idd_cancel_mouse_sync(d);
     else if (received) idd_resume_absolute_mouse(d,&position_reply);
     else if (d->mouse_sync_pending && now>=d->mouse_sync_deadline) idd_resume_absolute_mouse(d,NULL);
@@ -1653,17 +1751,45 @@ static UINT idd_monitor_refresh(HWND hwnd)
     return refresh >= DISPLAY_MIN_REFRESH ? min(refresh, DISPLAY_MAX_REFRESH) : 60;
 }
 
+static UINT idd_chrome_px(VmDisplayIdd *d)
+{
+    return d->fullscreen ? 0 : viewer_chrome_height_px(d->chrome);
+}
+
+/* Guest content area: the client area below the title bar, in client coordinates. The client
+   area no longer equals the guest display, so sizing code must use this, never GetClientRect. */
+static BOOL idd_content_rect(VmDisplayIdd *d, RECT *rc)
+{
+    LONG chrome;
+    if (!GetClientRect(d->hwnd, rc)) return FALSE;
+    chrome = (LONG)idd_chrome_px(d);
+    rc->top = rc->bottom < chrome ? rc->bottom : chrome;
+    return TRUE;
+}
+
+/* Keep guest pixels below the toolbar and outside the native nonclient frame. */
+static BOOL idd_window_size_for_content(VmDisplayIdd *d, UINT width, UINT height, SIZE *size)
+{
+    DWORD window_style = (DWORD)GetWindowLongW(d->hwnd, GWL_STYLE);
+    RECT rc = {0, 0, (LONG)width, (LONG)(height + idd_chrome_px(d))};
+    if (!AdjustWindowRectExForDpi(&rc, window_style, FALSE,
+        (DWORD)GetWindowLongW(d->hwnd, GWL_EXSTYLE), GetDpiForWindow(d->hwnd)))
+        return FALSE;
+    size->cx = rc.right - rc.left;
+    size->cy = rc.bottom - rc.top;
+    return TRUE;
+}
+
 /* Guest pixels are physical client pixels; only the nonclient frame scales. */
 static void idd_size_window_content(VmDisplayIdd *d, UINT width, UINT height)
 {
-    RECT rc = {0, 0, (LONG)width, (LONG)height};
-    if (!AdjustWindowRectExForDpi(&rc, (DWORD)GetWindowLongW(d->hwnd, GWL_STYLE),
-        FALSE, (DWORD)GetWindowLongW(d->hwnd, GWL_EXSTYLE), GetDpiForWindow(d->hwnd))) {
+    SIZE size;
+    if (!idd_window_size_for_content(d, width, height, &size)) {
         idd_log(d, L"Could not size viewer content (0x%08X).", GetLastError());
         return;
     }
     if (IsZoomed(d->hwnd)) ShowWindow(d->hwnd, SW_RESTORE);
-    if (!SetWindowPos(d->hwnd, NULL, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
+    if (!SetWindowPos(d->hwnd, NULL, 0, 0, size.cx, size.cy,
         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE))
         idd_log(d, L"Could not size viewer content (0x%08X).", GetLastError());
 }
@@ -1675,9 +1801,9 @@ static void idd_update_windowed_resolution(VmDisplayIdd *d)
     /* Evaluate on the timer too: CAPS may arrive well after viewer creation. */
     if (d->fullscreen || d->input_sizing || IsIconic(d->hwnd)) return;
     if (!TryEnterCriticalSection(&d->frame_cs)) return;
-    GetClientRect(d->hwnd, &client);
+    idd_content_rect(d, &client);
     target = asb_windowed_target(d->saved_windowed_width, d->saved_windowed_height,
-        d->size_mode, (UINT)client.right, (UINT)client.bottom);
+        d->size_mode, (UINT)(client.right - client.left), (UINT)(client.bottom - client.top));
     if (d->shared_offered && !d->windows_cpu_resize && !d->windowed_unavailable_reported) {
         d->windowed_unavailable_reported = TRUE;
         idd_log(d, L"Saved windowed resolution could not be applied; update the guest VDD. Keeping the working frame and saved preference.");
@@ -1771,7 +1897,8 @@ static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
     if (mode == DISPLAY_SIZE_WINDOW) {
         if (d->shared_refresh && (_wcsicmp(d->os_type, L"windows") != 0 || d->shared_ready))
             refresh = idd_monitor_refresh(d->hwnd);
-        GetClientRect(d->hwnd, &rc);
+        idd_content_rect(d, &rc);
+        OffsetRect(&rc, -rc.left, -rc.top);
         BOOL windows = _wcsicmp(d->os_type, L"windows") == 0;
         width = max(windows && d->windows_cpu_resize ? ASB_WINDOWS_MIN_WIDTH : DISPLAY_MIN_WIDTH, min(DISPLAY_MAX_WIDTH, (UINT)rc.right));
         height = max(windows && d->windows_cpu_resize ? ASB_WINDOWS_MIN_HEIGHT : DISPLAY_MIN_HEIGHT, min(DISPLAY_MAX_HEIGHT, (UINT)rc.bottom));
@@ -1796,15 +1923,27 @@ static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
     }
     LeaveCriticalSection(&d->frame_cs);
     if (resize_window && !d->fullscreen) {
-        rc.left = rc.top = 0;
-        rc.right = (LONG)width;
-        rc.bottom = (LONG)height;
-        AdjustWindowRectExForDpi(&rc, (DWORD)GetWindowLongW(d->hwnd, GWL_STYLE),
-            FALSE, (DWORD)GetWindowLongW(d->hwnd, GWL_EXSTYLE), GetDpiForWindow(d->hwnd));
-        if (IsZoomed(d->hwnd)) ShowWindow(d->hwnd, SW_RESTORE);
-        SetWindowPos(d->hwnd, NULL, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        SIZE size;
+        if (idd_window_size_for_content(d, width, height, &size)) {
+            if (IsZoomed(d->hwnd)) ShowWindow(d->hwnd, SW_RESTORE);
+            SetWindowPos(d->hwnd, NULL, 0, 0, size.cx, size.cy,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
     }
+}
+
+/* WinUI toolbar at (0,0,w,H) and render child below it. Fullscreen hides the toolbar.
+   Mouse input is already relative to the render child (idd_render_proc forwards its lParam). */
+static void idd_layout_children(VmDisplayIdd *d)
+{
+    RECT rc;
+    if (!d->hwnd) return;
+    if (d->chrome && GetClientRect(d->hwnd, &rc)) {
+        viewer_chrome_set_visible(d->chrome, !d->fullscreen);
+        viewer_chrome_layout(d->chrome, (UINT)rc.right);
+    }
+    if (d->render_hwnd && idd_content_rect(d, &rc))
+        MoveWindow(d->render_hwnd, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, TRUE);
 }
 
 
@@ -3076,6 +3215,7 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
     wchar_t title[300];
     MSG msg;
     HRESULT apartment = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    BOOL winui = SUCCEEDED(apartment) && SUCCEEDED(asb_winui_thread_start());
 
     ensure_idd_class(d->hInstance);
 
@@ -3083,12 +3223,13 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
 
     /* Correct the Windows client size using the created window's actual DPI. */
     {
-        DWORD style   = WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN;
+        /* WS_OVERLAPPEDWINDOW stays so snapping, animations and resizing remain native; the
+           custom title bar replaces only the caption. Shown once sized for the title bar. */
+        DWORD style   = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
         DWORD exstyle = 0;
         BOOL windows = _wcsicmp(d->os_type, L"windows") == 0;
         RECT wr = { 0, 0, 1920, 1080 };
         if (windows) {
-            style &= ~WS_VISIBLE;
             wr.right = (LONG)d->saved_windowed_width;
             wr.bottom = (LONG)d->saved_windowed_height;
         }
@@ -3106,58 +3247,44 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
         ui_log(L"IDD: CreateWindowEx failed (0x%08X)", GetLastError());
         d->open = FALSE;
         asb_fullscreen_discard_requests(WM_IDD_FULLSCREEN);
+        if (winui) asb_winui_thread_stop();
         if (SUCCEEDED(apartment)) CoUninitialize();
         return 1;
     }
-    if (_wcsicmp(d->os_type, L"windows") == 0) {
+
+    BOOL dark_caption = TRUE;
+    app_logo_attach(d->hwnd);
+    DwmSetWindowAttribute(d->hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_caption, sizeof(dark_caption));
+    if (winui) {
+        ViewerChromeConfig chrome = { TRUE, TRUE, WM_IDD_TAKE_CONTROL };
+        d->chrome = viewer_chrome_create(d->hwnd, &chrome);
+    }
+    if (!d->chrome) ui_log(L"IDD: The WinUI viewer toolbar could not be created.");
+    if (_wcsicmp(d->os_type, L"windows") == 0)
         idd_size_window_content(d, d->saved_windowed_width, d->saved_windowed_height);
-        ShowWindow(d->hwnd, SW_SHOW);
-    }
+    else
+        idd_size_window_content(d, 1920, 1080);
+    ShowWindow(d->hwnd, SW_SHOW);
 
-    /* Dark mode title bar to match AppSandbox main window */
-    {
-        BOOL dark = TRUE;
-        DwmSetWindowAttribute(d->hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
-    }
-
-    /* Add options to the system menu (right-click title bar) */
-    {
-        HMENU sysmenu = GetSystemMenu(d->hwnd, FALSE);
-        if (sysmenu) {
-            AppendMenuW(sysmenu, MF_SEPARATOR, 0, NULL);
-            AppendMenuW(sysmenu, MF_STRING, IDM_AUDIO_MUTE, L"Mute audio");
-            AppendMenuW(sysmenu, MF_STRING, IDM_XMIT_HOTKEYS, L"Transmit Keyboard Hotkeys");
-            AppendMenuW(sysmenu, MF_STRING, IDM_SHARE_CLIPBOARD, L"Share clipboard");
-            AppendMenuW(sysmenu, MF_STRING, IDM_FULLSCREEN, L"Borderless fullscreen");
-            if (!_wcsicmp(d->os_type, L"Windows"))
-                AppendMenuW(sysmenu, MF_STRING | MF_GRAYED, IDM_AUTO_DISPLAYS,
-                            L"Automatically disable non AppSandbox displays");
-            AppendMenuW(sysmenu, MF_STRING | MF_GRAYED, IDM_MATCH_WINDOW, L"Match window size");
-            if (!_wcsicmp(d->os_type, L"Windows"))
-                AppendMenuW(sysmenu, MF_STRING | MF_GRAYED, IDM_SEND_SAS, L"Send Ctrl+Alt+Del");
-            AppendMenuW(sysmenu, MF_STRING, IDM_SHOW_LOG, L"Show Log");
-            CheckMenuItem(sysmenu, IDM_XMIT_HOTKEYS,
-                          MF_BYCOMMAND | (d->transmit_hotkeys ? MF_CHECKED : MF_UNCHECKED));
-            CheckMenuItem(sysmenu, IDM_SHARE_CLIPBOARD,
-                          MF_BYCOMMAND | (d->share_clipboard ? MF_CHECKED : MF_UNCHECKED));
-        }
-    }
+    /* The window menu stays stock; viewer options live in the Power and View menus. */
+    idd_enable_dark_menus(d->hwnd);
 
     /* Bring the display window to the foreground on open */
     ShowWindow(d->hwnd, SW_SHOW);
     BringWindowToTop(d->hwnd);
     SetForegroundWindow(d->hwnd);
 
-    /* Render child fills entire client area */
+    /* Render child fills the content area below the title bar */
     {
         RECT rc;
-        GetClientRect(d->hwnd, &rc);
+        idd_content_rect(d, &rc);
 
         d->render_hwnd = CreateWindowExW(
             0, IDD_RENDER_CLASS, NULL,
             WS_CHILD | WS_VISIBLE,
-            0, 0, rc.right, rc.bottom,
+            rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
             d->hwnd, NULL, d->hInstance, NULL);
+        idd_layout_children(d);
     }
 
     /* Separate top-level log window */
@@ -3176,6 +3303,7 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
         if (d->log_hwnd) {
             /* Dark mode title bar to match AppSandbox main window */
             BOOL dark = TRUE;
+            app_logo_attach(d->log_hwnd);
             DwmSetWindowAttribute(d->log_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
 
             /* Fill the log window with a listbox */
@@ -3213,6 +3341,7 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
     if (SUCCEEDED(apartment))
         d->agent_overlay = agent_overlay_create(d->render_hwnd,d->hwnd,WM_IDD_TAKE_CONTROL,WM_IDD_FULLSCREEN,WM_IDD_VIEWER_OPTIONS,d->vm_id);
 
+    agent_overlay_set_native_windowed(d->agent_overlay, d->chrome != NULL);
     agent_overlay_set_pinned(d->agent_overlay,d->fullscreen_pinned);
 
     /* Start the recv thread now that the window and D3D11 are ready */
@@ -3242,6 +3371,7 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
         d->hwnd = NULL;
         d->open = FALSE;
         asb_fullscreen_discard_requests(WM_IDD_FULLSCREEN);
+        if (winui) asb_winui_thread_stop();
         if (SUCCEEDED(apartment)) CoUninitialize();
         return 1;
     }
@@ -3254,10 +3384,16 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
     if (d->stop)
         PostMessageW(d->hwnd, WM_CLOSE, 0, 0);
 
-    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+    int result;
+    while ((result = GetMessageW(&msg, NULL, 0, 0)) > 0) {
+        if (!d->kbd_hook && (msg.message == WM_KEYDOWN || msg.message == WM_KEYUP) &&
+            idd_chrome_shortcut(d, (UINT)msg.wParam, msg.message == WM_KEYUP)) continue;
+        if (asb_winui_pretranslate(&msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    if (result < 0 && d->hwnd) SendMessageW(d->hwnd, WM_CLOSE, 0, 0);
+    if (winui) asb_winui_thread_stop();
     /* Quit can precede already-posted requests. Complete their retained references. */
     asb_fullscreen_discard_requests(WM_IDD_FULLSCREEN);
     if (SUCCEEDED(apartment)) CoUninitialize();
@@ -3363,7 +3499,10 @@ static BOOL idd_set_fullscreen(VmDisplayIdd *d,BOOL enabled)
         SetWindowPos(d->hwnd,NULL,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
     }
     d->input_sizing=FALSE;
+    idd_layout_children(d);
     agent_overlay_set_fullscreen(d->agent_overlay,d->fullscreen);
+    if (d->fullscreen && d->render_hwnd && GetForegroundWindow() == d->hwnd)
+        SetFocus(d->render_hwnd);
     idd_update_display_size(d,FALSE);
     idd_update_relative_mouse(d);
     asb_events_changed();
@@ -3418,9 +3557,9 @@ static BOOL idd_request_fullscreen(VmDisplayIdd *d,BOOL enabled,AsbFullscreenReq
         config.dwCommonButtons=TDCBF_CANCEL_BUTTON;
         config.pszWindowTitle=L"Before entering fullscreen";
         config.pszMainInstruction=L"Before entering fullscreen";
-        config.pszContent=L"Fullscreen controls are hidden by default. Hold the pointer at the top-center screen edge for half a second to reveal Viewer options and Exit fullscreen. Use Pin fullscreen controls in Viewer options to keep both controls visible.";
+        config.pszContent=L"Fullscreen controls are hidden by default. Hold the pointer at the top-center screen edge for half a second to reveal Viewer options and Exit fullscreen. Use View > Pin Fullscreen Controls (also under Viewer options) to keep both controls visible.";
         if (d->fullscreen_pinned)
-            config.pszFooter=L"Pin fullscreen controls is currently enabled for this VM. Both controls will stay visible.";
+            config.pszFooter=L"Pin Fullscreen Controls is currently enabled for this VM. Both controls will stay visible.";
         config.cButtons=1;config.pButtons=&enter;config.nDefaultButton=IDOK;
         config.pszVerificationText=L"Don't show this again for this VM";
         config.pfCallback=idd_fullscreen_dialog_callback;config.lpCallbackData=(LONG_PTR)&prompt;
@@ -3447,17 +3586,284 @@ done:
 }
 /* END FULLSCREEN ENTRY GATE */
 
-static void idd_viewer_option_state(VmDisplayIdd *d,UINT *enabled,UINT *checked)
+/* ---- Power / View menus (AppSandbox-kco.2) ---- */
+
+/* Dark popup menus: the undocumented uxtheme ordinals Explorer uses (Windows 10 1903, build 18362,
+   and later): 135 SetPreferredAppMode(AllowDark), 133 AllowDarkModeForWindow, 136 FlushMenuThemes.
+   Missing ordinals or an older build leave the menus light. */
+static INIT_ONCE g_dark_menus_once = INIT_ONCE_STATIC_INIT;
+typedef BOOL (WINAPI *IddAllowDarkModeForWindowFn)(HWND, BOOL);
+static IddAllowDarkModeForWindowFn g_allow_dark_mode_for_window;
+
+static BOOL CALLBACK idd_dark_menus_init(PINIT_ONCE once, PVOID parameter, PVOID *context)
 {
-    *enabled=28 | (1u<<AGENT_VIEWER_OPTION_PIN);*checked=0;
-    if (d->fullscreen_pinned) *checked|=1u<<AGENT_VIEWER_OPTION_PIN;
-    if (asb_vm_sas_supported((AsbVm)asb_find_vm_by_id(d->vm_id))) *enabled|=1;
-    if (_wcsicmp(d->os_type,L"windows") == 0 ? idd_windowed_match_available(d) :
-        idd_resize_available(d)) *enabled|=2;
-    if (d->size_mode==DISPLAY_SIZE_WINDOW) *checked|=2;
-    if (d->share_clipboard) *checked|=4;
-    if (d->transmit_hotkeys) *checked|=8;
-    if (d->audio_muted) *checked|=16;
+    typedef LONG (WINAPI *RtlGetVersionFn)(PRTL_OSVERSIONINFOW);
+    typedef int (WINAPI *SetPreferredAppModeFn)(int);
+    typedef void (WINAPI *FlushMenuThemesFn)(void);
+    RTL_OSVERSIONINFOW version = { sizeof(version) };
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll"), uxtheme;
+    RtlGetVersionFn get_version;
+    SetPreferredAppModeFn set_mode;
+    FlushMenuThemesFn flush;
+    IddAllowDarkModeForWindowFn allow;
+    (void)once; (void)parameter; (void)context;
+    get_version = ntdll ? (RtlGetVersionFn)(void *)GetProcAddress(ntdll, "RtlGetVersion") : NULL;
+    if (!get_version || get_version(&version) != 0 || version.dwBuildNumber < 18362) return TRUE;
+    uxtheme = LoadLibraryExW(L"uxtheme.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!uxtheme) return TRUE;
+    set_mode = (SetPreferredAppModeFn)(void *)GetProcAddress(uxtheme, MAKEINTRESOURCEA(135));
+    allow = (IddAllowDarkModeForWindowFn)(void *)GetProcAddress(uxtheme, MAKEINTRESOURCEA(133));
+    flush = (FlushMenuThemesFn)(void *)GetProcAddress(uxtheme, MAKEINTRESOURCEA(136));
+    if (!set_mode || !allow || !flush) return TRUE;
+    set_mode(1); /* AllowDark: follow the system app theme */
+    flush();
+    g_allow_dark_mode_for_window = allow;
+    return TRUE;
+}
+
+static void idd_enable_dark_menus(HWND hwnd)
+{
+    InitOnceExecuteOnce(&g_dark_menus_once, idd_dark_menus_init, NULL, NULL);
+    if (g_allow_dark_mode_for_window && hwnd) g_allow_dark_mode_for_window(hwnd, TRUE);
+}
+
+/* Display modes before AppSandbox-eh6.14: Windows guests choose between Resize Display to Window
+   (WINDOW slot) and a fixed resolution (GUEST slot with the saved size); Linux guests between
+   Resize Display to Window and following the guest (GUEST slot), which is Resize Window to Display.
+   eh6.14 adds the missing mode per guest type and the 1:1 (unscaled) rendering behind Scale to Fit. */
+static UINT idd_current_mode_command(VmDisplayIdd *d)
+{
+    if (d->size_mode == DISPLAY_SIZE_WINDOW) return IDM_MODE_RESIZE_GUEST;
+    return _wcsicmp(d->os_type, L"windows") == 0 ? IDM_MODE_FIXED : IDM_MODE_RESIZE_WINDOW;
+}
+
+static BOOL idd_mode_command_available(VmDisplayIdd *d, UINT id)
+{
+    BOOL windows = _wcsicmp(d->os_type, L"windows") == 0;
+    if (id == (UINT)(windows ? IDM_MODE_RESIZE_WINDOW : IDM_MODE_FIXED)) return FALSE;
+    return windows ? idd_windowed_match_available(d) : idd_resize_available(d);
+}
+
+/* Switches between the two modes the guest type supports (see idd_current_mode_command). */
+static void idd_toggle_match(VmDisplayIdd *d)
+{
+    BOOL enabled;
+    if (_wcsicmp(d->os_type,L"windows") == 0) {
+        idd_toggle_windowed_match(d);
+        return;
+    }
+    enabled = idd_resize_available(d);
+    if (enabled) {
+        d->size_mode = d->size_mode == DISPLAY_SIZE_WINDOW ? DISPLAY_SIZE_GUEST : DISPLAY_SIZE_WINDOW;
+    }
+    if (enabled) idd_update_display_size(d, TRUE);
+}
+
+static void idd_menu_item(HMENU menu, UINT id, const wchar_t *text, BOOL enabled, BOOL checked)
+{
+    AppendMenuW(menu, MF_STRING | (enabled ? MF_ENABLED : MF_GRAYED) | (checked ? MF_CHECKED : MF_UNCHECKED),
+                id, text);
+}
+
+/* Builds a menu from the current state; every open gets a fresh one, so checks never go stale. */
+static HMENU idd_build_menu(VmDisplayIdd *d, UINT which)
+{
+    AsbVm vm = (AsbVm)asb_find_vm_by_id(d->vm_id);
+    BOOL windows = _wcsicmp(d->os_type, L"windows") == 0;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return NULL;
+    if (which == IDC_CHROME_POWER) {
+        if (windows) {
+            idd_menu_item(menu, IDM_SEND_SAS, L"Send Ctrl+Alt+Del", asb_vm_sas_supported(vm), FALSE);
+            AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+        }
+        idd_menu_item(menu, IDM_POWER_SHUTDOWN, L"Shut Down", TRUE, FALSE);
+        idd_menu_item(menu, IDM_POWER_STOP, L"Force Stop", TRUE, FALSE);
+        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+        idd_menu_item(menu, IDM_CLOSE_WINDOW, L"Close Window", TRUE, FALSE);
+        return menu;
+    }
+    {
+        UINT current = idd_current_mode_command(d);
+        idd_menu_item(menu, IDM_MODE_RESIZE_GUEST, L"Resize Display to Window",
+                      idd_mode_command_available(d, IDM_MODE_RESIZE_GUEST), FALSE);
+        idd_menu_item(menu, IDM_MODE_RESIZE_WINDOW, L"Resize Window to Display",
+                      idd_mode_command_available(d, IDM_MODE_RESIZE_WINDOW), FALSE);
+        idd_menu_item(menu, IDM_MODE_FIXED, L"Fixed Resolution",
+                      idd_mode_command_available(d, IDM_MODE_FIXED), FALSE);
+        CheckMenuRadioItem(menu, IDM_MODE_RESIZE_GUEST, IDM_MODE_FIXED, current, MF_BYCOMMAND);
+        /* Fixed mode always scales to fit until eh6.14 adds unscaled (1:1) rendering. */
+        idd_menu_item(menu, IDM_SCALE_TO_FIT, L"Scale to Fit", FALSE, TRUE);
+        if (!idd_resize_available(d))
+            idd_menu_item(menu, IDM_RESIZE_HINT, L"Resizing modes need the AppSandbox display driver in the guest",
+                          FALSE, FALSE);
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    idd_menu_item(menu, IDM_FULLSCREEN, L"Fullscreen", d->fullscreen || agent_overlay_is_ready(d->agent_overlay),
+                  d->fullscreen);
+    idd_menu_item(menu, IDM_PIN_CONTROLS, L"Pin Fullscreen Controls", TRUE, d->fullscreen_pinned);
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    idd_menu_item(menu, IDM_SHARE_CLIPBOARD, L"Share Clipboard", TRUE, d->share_clipboard);
+    idd_menu_item(menu, IDM_XMIT_HOTKEYS, L"Transmit Keyboard Hotkeys", TRUE, d->transmit_hotkeys);
+    idd_menu_item(menu, IDM_AUDIO_MUTE, L"Mute Audio", TRUE, d->audio_muted);
+    if (windows) {
+        int state = asb_vm_display_monitor_state(vm);
+        idd_menu_item(menu, IDM_AUTO_DISPLAYS, L"Automatically Disable Non-AppSandbox Displays", state >= 0, state > 0);
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    idd_menu_item(menu, IDM_SHOW_LOG, L"Show Log", TRUE, FALSE);
+    return menu;
+}
+
+static BOOL idd_confirm_force_stop(VmDisplayIdd *d)
+{
+    TASKDIALOG_BUTTON stop = { IDOK, L"Force Stop" };
+    TASKDIALOGCONFIG config = {0};
+    int button = IDCANCEL;
+    config.cbSize = sizeof(config);
+    config.hwndParent = d->hwnd;
+    config.hInstance = d->hInstance;
+    config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+    config.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+    config.pszWindowTitle = d->vm_name;
+    config.pszMainIcon = TD_WARNING_ICON;
+    config.pszMainInstruction = L"Force stop this VM?";
+    config.pszContent = L"Unsaved work in the VM will be lost.";
+    config.cButtons = 1;
+    config.pButtons = &stop;
+    config.nDefaultButton = IDCANCEL;
+    if (FAILED(TaskDialogIndirect(&config, &button, NULL, NULL))) return FALSE;
+    return button == IDOK && !d->stop;
+}
+
+/* One dispatch for the Power and View menus and the fullscreen Viewer options menu. */
+static void idd_command(VmDisplayIdd *d, UINT id)
+{
+    AsbVm vm = (AsbVm)asb_find_vm_by_id(d->vm_id);
+    switch (id) {
+    case IDM_SEND_SAS:
+        if (FAILED(asb_vm_send_sas(vm)))
+            idd_log(d, L"Could not queue Ctrl+Alt+Del.");
+        break;
+    case IDM_POWER_SHUTDOWN:
+    case IDM_POWER_STOP:
+        /* The UI thread tears the viewer down with the VM; the viewer never destroys itself. */
+        if (id == IDM_POWER_STOP && !idd_confirm_force_stop(d)) break;
+        if (d->main_hwnd && !d->stop)
+            PostMessageW(d->main_hwnd, WM_VM_DISPLAY_POWER,
+                id == IDM_POWER_STOP ? VM_DISPLAY_POWER_STOP : VM_DISPLAY_POWER_SHUTDOWN, (LPARAM)d->vm_id);
+        break;
+    case IDM_CLOSE_WINDOW:
+        PostMessageW(d->hwnd, WM_CLOSE, 0, 0);
+        break;
+    case IDM_MODE_RESIZE_GUEST:
+    case IDM_MODE_RESIZE_WINDOW:
+    case IDM_MODE_FIXED:
+        if (id != idd_current_mode_command(d) && idd_mode_command_available(d, id)) idd_toggle_match(d);
+        break;
+    case IDM_FULLSCREEN:
+        vm_display_idd_set_fullscreen(d, !d->fullscreen);
+        break;
+    case IDM_PIN_CONTROLS: {
+        BOOL pinned = !d->fullscreen_pinned;
+        if (SUCCEEDED(asb_vm_set_fullscreen_pinned(vm, pinned))) {
+            d->fullscreen_pinned = pinned;
+            agent_overlay_set_pinned(d->agent_overlay, pinned);
+        } else idd_log(d, L"Could not save fullscreen control pinning.");
+        break;
+    }
+    case IDM_SHARE_CLIPBOARD:
+        d->share_clipboard = !d->share_clipboard;
+        vm_integration_set_clipboard_sharing(d->integration, d->share_clipboard);
+        SendMessageW(d->hwnd, WM_IDD_CLIPBOARD_READY, 0, 0);
+        if (FAILED(asb_vm_set_display_clipboard(vm, d->share_clipboard)))
+            idd_log(d, L"Could not save viewer settings.");
+        idd_log(d, d->share_clipboard ? L"Clipboard sharing: ON." : L"Clipboard sharing: OFF.");
+        break;
+    case IDM_XMIT_HOTKEYS:
+        d->transmit_hotkeys = !d->transmit_hotkeys;
+        if (!d->transmit_hotkeys) {
+            /* Release anything the guest may be holding from this mode. */
+            idd_flush_held_keys(d);
+        }
+        idd_update_kbd_hook(d);
+        if (FAILED(asb_vm_set_display_hotkeys(vm, d->transmit_hotkeys)))
+            idd_log(d, L"Could not save viewer settings.");
+        idd_log(d, d->transmit_hotkeys
+                    ? L"Transmit Keyboard Hotkeys: ON."
+                    : L"Transmit Keyboard Hotkeys: OFF.");
+        break;
+    case IDM_AUDIO_MUTE: {
+        wchar_t title[300];
+        d->audio_muted = !d->audio_muted;
+        vm_integration_set_audio_muted(d->integration, d->audio_muted);   /* VM-wide */
+        if (d->audio_muted)
+            swprintf_s(title, 300, L"\U0001F507 %s - IDD Display", d->vm_name);
+        else
+            swprintf_s(title, 300, L"%s - IDD Display", d->vm_name);
+        SetWindowTextW(d->hwnd, title);
+        idd_log(d, d->audio_muted ? L"Audio muted." : L"Audio unmuted.");
+        break;
+    }
+    case IDM_AUTO_DISPLAYS: {
+        int state = asb_vm_display_monitor_state(vm);
+        if (state >= 0 && FAILED(asb_vm_set_display_monitor_enabled(vm, !state)))
+            idd_log(d, L"Could not queue the display watcher setting.");
+        break;
+    }
+    case IDM_SHOW_LOG:
+        /* Reveal the log window (hidden by default). Closing it via its own [X] just hides it
+           again (see idd_log_proc WM_CLOSE), so this item can re-open it any number of times. */
+        if (d->log_hwnd && IsWindow(d->log_hwnd)) {
+            if (IsIconic(d->log_hwnd))
+                ShowWindow(d->log_hwnd, SW_RESTORE);
+            else
+                ShowWindow(d->log_hwnd, SW_SHOW);
+            BringWindowToTop(d->log_hwnd);
+            SetForegroundWindow(d->log_hwnd);
+        }
+        break;
+    }
+}
+
+/* Runs a menu modally under (or centered below) the anchor and dispatches the choice. */
+static void idd_track_menu(VmDisplayIdd *d, HMENU menu, const RECT *anchor, BOOL centered)
+{
+    TPMPARAMS params = { sizeof(params) };
+    UINT command;
+    if (!menu) return;
+    idd_enable_dark_menus(d->hwnd);
+    params.rcExclude = *anchor;
+    command = (UINT)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_TOPALIGN | TPM_VERTICAL |
+        (centered ? TPM_CENTERALIGN : TPM_LEFTALIGN),
+        centered ? (anchor->left + anchor->right) / 2 : anchor->left, anchor->bottom, d->hwnd, &params);
+    DestroyMenu(menu);
+    if (command && !d->stop && d->hwnd) idd_command(d, command);
+}
+
+static void idd_show_chrome_menu(VmDisplayIdd *d, UINT which)
+{
+    RECT anchor;
+    if (viewer_chrome_menu_anchor(d->chrome, which, &anchor))
+        idd_track_menu(d, idd_build_menu(d, which), &anchor, FALSE);
+}
+
+/* Fullscreen strip Viewer options button: Power and View as submenus. */
+static void idd_show_fullscreen_menu(VmDisplayIdd *d)
+{
+    HMENU menu = CreatePopupMenu(), power, view;
+    RECT anchor;
+    if (!menu) return;
+    power = idd_build_menu(d, IDC_CHROME_POWER);
+    view = idd_build_menu(d, IDC_CHROME_VIEW);
+    if (power) AppendMenuW(menu, MF_POPUP, (UINT_PTR)power, L"Power");
+    if (view) AppendMenuW(menu, MF_POPUP, (UINT_PTR)view, L"View");
+    if (!agent_overlay_options_anchor(d->agent_overlay, &anchor)) {
+        POINT cursor = {0};
+        GetCursorPos(&cursor);
+        SetRect(&anchor, cursor.x, cursor.y, cursor.x + 1, cursor.y + 1);
+    }
+    idd_track_menu(d, menu, &anchor, TRUE);
 }
 
 static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -3467,6 +3873,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == WM_CREATE) {
         CREATESTRUCTW *cs = (CREATESTRUCTW *)lp;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)cs->lpCreateParams);
+        if (cs->lpCreateParams) ((VmDisplayIdd *)cs->lpCreateParams)->hwnd = hwnd;
         return 0;
     }
 
@@ -3476,6 +3883,8 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         ((msg>=WM_KEYFIRST && msg<=WM_KEYLAST) || (msg>=WM_MOUSEFIRST && msg<=WM_MOUSELAST) ||
          msg==WM_INPUT || msg==WM_IDD_VIEWER_OPTIONS || msg==WM_IDD_TAKE_CONTROL)) return 0;
 
+    if (d && msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST &&
+        viewer_chrome_has_focus(d->chrome)) return 0;
     if (d && (msg==WM_MOUSEMOVE || msg==WM_NCMOUSEMOVE)) agent_overlay_pointer_activity(d->agent_overlay);
     if (d && !d->mouse_buttons && agent_overlay_mouse(d->agent_overlay, msg, wp, lp)) return 0;
 
@@ -3485,24 +3894,25 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         idd_resume_absolute_mouse(d, NULL);
 
     switch (msg) {
-    case WM_IDD_VIEWER_OPTIONS:
-        if (d && d->fullscreen) {
-            UINT enabled=0,checked=0;
-            if (wp==AGENT_VIEWER_OPTION_PIN) {
-                BOOL pinned=!d->fullscreen_pinned;
-                HRESULT hr=asb_vm_set_fullscreen_pinned((AsbVm)asb_find_vm_by_id(d->vm_id),pinned);
-                if (SUCCEEDED(hr)) {
-                    d->fullscreen_pinned=pinned;
-                    agent_overlay_set_pinned(d->agent_overlay,pinned);
-                } else idd_log(d,L"Could not save fullscreen control pinning.");
+    case WM_COMMAND:
+        if (d && !d->stop && !d->fullscreen_entry_active && d->chrome && (ViewerChrome *)lp == d->chrome) {
+            switch (LOWORD(wp)) {
+            case IDC_CHROME_POWER:
+            case IDC_CHROME_VIEW:
+                idd_show_chrome_menu(d, LOWORD(wp));
+                break;
+            case IDC_CHROME_FULLSCREEN:
+                vm_display_idd_set_fullscreen(d, TRUE);
+                break;
             }
-            idd_viewer_option_state(d,&enabled,&checked);
-            if (wp<ARRAYSIZE(g_viewer_commands) && (enabled&(1u<<wp))) {
-                SendMessageW(hwnd,WM_SYSCOMMAND,g_viewer_commands[wp],0);
-                idd_viewer_option_state(d,&enabled,&checked);
-            }
-            agent_overlay_viewer_options(d->agent_overlay,enabled,checked);
+            return 0;
         }
+        break;
+    case WM_IDD_SWITCH_FOCUS:
+        if (d) idd_switch_focus(d);
+        return 0;
+    case WM_IDD_VIEWER_OPTIONS:
+        if (d && d->fullscreen) idd_show_fullscreen_menu(d);
         return 0;
     case WM_IDD_FULLSCREEN:
         if (lp) {
@@ -3515,126 +3925,13 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return d && idd_request_fullscreen(d,!!wp,NULL);
     case WM_IDD_TAKE_CONTROL:
-        if (d) {
+        if (d && lp && !d->stop) {
             if (wp == ASB_INPUT_USER_GRANT || wp == ASB_INPUT_USER_REVOKE || wp == ASB_INPUT_USER_CANCEL) {
                 d->pending_agent_command=(UINT)wp;
                 d->pending_agent_work=(UINT32)lp;
             }
         }
         return 0;
-    case WM_INITMENU:
-        if (d) {
-            UINT enabled,checked;
-            HMENU menu = GetSystemMenu(hwnd, FALSE);
-            idd_viewer_option_state(d,&enabled,&checked);
-            for (UINT i=0;i<ARRAYSIZE(g_viewer_commands);++i) {
-                EnableMenuItem(menu,g_viewer_commands[i],MF_BYCOMMAND | ((enabled&(1u<<i))?MF_ENABLED:MF_GRAYED));
-                CheckMenuItem(menu,g_viewer_commands[i],MF_BYCOMMAND | ((checked&(1u<<i))?MF_CHECKED:MF_UNCHECKED));
-            }
-            EnableMenuItem(menu,IDM_FULLSCREEN,MF_BYCOMMAND |
-                (agent_overlay_is_ready(d->agent_overlay)?MF_ENABLED:MF_GRAYED));
-            CheckMenuItem(menu,IDM_FULLSCREEN,MF_BYCOMMAND | (d->fullscreen?MF_CHECKED:MF_UNCHECKED));
-            if (!_wcsicmp(d->os_type, L"Windows")) {
-                int state = asb_vm_display_monitor_state((AsbVm)asb_find_vm_by_id(d->vm_id));
-                EnableMenuItem(menu, IDM_AUTO_DISPLAYS, MF_BYCOMMAND | (state >= 0 ? MF_ENABLED : MF_GRAYED));
-                CheckMenuItem(menu, IDM_AUTO_DISPLAYS, MF_BYCOMMAND | (state > 0 ? MF_CHECKED : MF_UNCHECKED));
-            }
-        }
-        break;
-    case WM_SYSCOMMAND:
-        if (d && (wp & 0xFFF0)==IDM_FULLSCREEN) {
-            vm_display_idd_set_fullscreen(d,!d->fullscreen);
-            return 0;
-        }
-        if (d && (wp & 0xFFF0) == IDM_SEND_SAS) {
-            if (FAILED(asb_vm_send_sas((AsbVm)asb_find_vm_by_id(d->vm_id))))
-                idd_log(d, L"Could not queue Ctrl+Alt+Del.");
-            return 0;
-        }
-        if (d && (wp & 0xFFF0) == IDM_AUTO_DISPLAYS) {
-            AsbVm vm = (AsbVm)asb_find_vm_by_id(d->vm_id);
-            int state = asb_vm_display_monitor_state(vm);
-            if (state >= 0 && FAILED(asb_vm_set_display_monitor_enabled(vm, !state)))
-                idd_log(d, L"Could not queue the display watcher setting.");
-            return 0;
-        }
-        if (d && (wp & 0xFFF0) == IDM_SHARE_CLIPBOARD) {
-            HMENU sysmenu = GetSystemMenu(hwnd, FALSE);
-            d->share_clipboard = !d->share_clipboard;
-            CheckMenuItem(sysmenu, IDM_SHARE_CLIPBOARD,
-                          MF_BYCOMMAND | (d->share_clipboard ? MF_CHECKED : MF_UNCHECKED));
-            vm_integration_set_clipboard_sharing(d->integration, d->share_clipboard);
-            SendMessageW(hwnd, WM_IDD_CLIPBOARD_READY, 0, 0);
-            if (FAILED(asb_vm_set_display_clipboard((AsbVm)asb_find_vm_by_id(d->vm_id), d->share_clipboard)))
-                idd_log(d, L"Could not save viewer settings.");
-            idd_log(d, d->share_clipboard ? L"Clipboard sharing: ON." : L"Clipboard sharing: OFF.");
-            return 0;
-        }
-        if (d && (wp & 0xFFF0) == IDM_MATCH_WINDOW) {
-            BOOL enabled;
-            if (_wcsicmp(d->os_type,L"windows") == 0) {
-                idd_toggle_windowed_match(d);
-                return 0;
-            }
-            enabled = idd_resize_available(d);
-            if (enabled) {
-                d->size_mode = d->size_mode == DISPLAY_SIZE_WINDOW ? DISPLAY_SIZE_GUEST : DISPLAY_SIZE_WINDOW;
-            }
-            if (enabled) idd_update_display_size(d, TRUE);
-            return 0;
-        }
-        if (d && (wp & 0xFFF0) == IDM_AUDIO_MUTE) {
-            HMENU sysmenu = GetSystemMenu(hwnd, FALSE);
-            wchar_t title[300];
-            d->audio_muted = !d->audio_muted;
-            vm_integration_set_audio_muted(d->integration, d->audio_muted);   /* VM-wide */
-            if (sysmenu) {
-                CheckMenuItem(sysmenu, IDM_AUDIO_MUTE,
-                              MF_BYCOMMAND | (d->audio_muted ? MF_CHECKED : MF_UNCHECKED));
-            }
-            if (d->audio_muted)
-                swprintf_s(title, 300, L"\U0001F507 %s - IDD Display", d->vm_name);
-            else
-                swprintf_s(title, 300, L"%s - IDD Display", d->vm_name);
-            SetWindowTextW(hwnd, title);
-            idd_log(d, d->audio_muted ? L"Audio muted." : L"Audio unmuted.");
-            return 0;
-        }
-        if (d && (wp & 0xFFF0) == IDM_XMIT_HOTKEYS) {
-            HMENU sysmenu = GetSystemMenu(hwnd, FALSE);
-            d->transmit_hotkeys = !d->transmit_hotkeys;
-            if (sysmenu) {
-                CheckMenuItem(sysmenu, IDM_XMIT_HOTKEYS,
-                              MF_BYCOMMAND | (d->transmit_hotkeys ? MF_CHECKED : MF_UNCHECKED));
-            }
-            if (!d->transmit_hotkeys) {
-                /* Release anything the guest may be holding from this mode. */
-                idd_flush_held_keys(d);
-            }
-            idd_update_kbd_hook(d);
-            if (FAILED(asb_vm_set_display_hotkeys((AsbVm)asb_find_vm_by_id(d->vm_id), d->transmit_hotkeys)))
-                idd_log(d, L"Could not save viewer settings.");
-            idd_log(d, d->transmit_hotkeys
-                        ? L"Transmit Keyboard Hotkeys: ON."
-                        : L"Transmit Keyboard Hotkeys: OFF.");
-            return 0;
-        }
-        if (d && (wp & 0xFFF0) == IDM_SHOW_LOG) {
-            /* Reveal the log window (hidden by default). Closing it via its
-               own [X] just hides it again (see idd_log_proc WM_CLOSE), so
-               this item can re-open it any number of times. */
-            if (d->log_hwnd && IsWindow(d->log_hwnd)) {
-                if (IsIconic(d->log_hwnd))
-                    ShowWindow(d->log_hwnd, SW_RESTORE);
-                else
-                    ShowWindow(d->log_hwnd, SW_SHOW);
-                BringWindowToTop(d->log_hwnd);
-                SetForegroundWindow(d->log_hwnd);
-            }
-            return 0;
-        }
-        break;
-
     case WM_CLOSE:
         if (d && d->fullscreen_entry_active) {
             d->fullscreen_close_pending=TRUE;
@@ -3716,6 +4013,8 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (d) {
             agent_overlay_destroy(d->agent_overlay);
             d->agent_overlay = NULL;
+            viewer_chrome_destroy(d->chrome);
+            d->chrome = NULL;
             d->stop = TRUE;
             idd_update_relative_mouse(d);
         }
@@ -3738,27 +4037,36 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         wr.left = 0; wr.top = 0;
         wr.right = match_window ? (d->windows_cpu_resize ? ASB_WINDOWS_MIN_WIDTH : DISPLAY_MIN_WIDTH) : 320;
         wr.bottom = match_window ? (d->windows_cpu_resize ? ASB_WINDOWS_MIN_HEIGHT : DISPLAY_MIN_HEIGHT) : 180;
-        AdjustWindowRectExForDpi(&wr, style, FALSE, exstyle, GetDpiForWindow(hwnd));
+        if (d && d->hwnd) {
+            /* Content minimum plus the title bar, which keeps every control reachable. */
+            SIZE size;
+            UINT chrome_min = viewer_chrome_min_width_px(d->chrome);
+            if ((UINT)wr.right < chrome_min) wr.right = (LONG)chrome_min;
+            if (idd_window_size_for_content(d, (UINT)wr.right, (UINT)wr.bottom, &size)) {
+                wr.right = size.cx;
+                wr.bottom = size.cy;
+            }
+        } else {
+            AdjustWindowRectExForDpi(&wr, style, FALSE, exstyle, GetDpiForWindow(hwnd));
+        }
         mmi->ptMinTrackSize.x = wr.right - wr.left;
         mmi->ptMinTrackSize.y = wr.bottom - wr.top;
-        if (d && d->frame_width > 0 && d->frame_height > 0) {
-            wr.left = 0; wr.top = 0;
+        if (d && d->hwnd && d->frame_width > 0 && d->frame_height > 0) {
+            SIZE size;
             BOOL windows = _wcsicmp(d->os_type,L"windows") == 0;
-            wr.right = (LONG)(match_window || windows ? DISPLAY_MAX_WIDTH : d->frame_width);
-            wr.bottom = (LONG)(match_window || windows ? DISPLAY_MAX_HEIGHT : d->frame_height);
-            AdjustWindowRectExForDpi(&wr, style, FALSE, exstyle, GetDpiForWindow(hwnd));
-            mmi->ptMaxTrackSize.x = wr.right - wr.left;
-            mmi->ptMaxTrackSize.y = wr.bottom - wr.top;
+            if (idd_window_size_for_content(d,
+                    match_window || windows ? DISPLAY_MAX_WIDTH : d->frame_width,
+                    match_window || windows ? DISPLAY_MAX_HEIGHT : d->frame_height, &size)) {
+                mmi->ptMaxTrackSize.x = max(size.cx, mmi->ptMinTrackSize.x);
+                mmi->ptMaxTrackSize.y = max(size.cy, mmi->ptMinTrackSize.y);
+            }
         }
         return 0;
     }
 
     case WM_SIZE:
         if (d) {
-            RECT rc;
-            GetClientRect(hwnd, &rc);
-            if (d->render_hwnd)
-                MoveWindow(d->render_hwnd, 0, 0, rc.right, rc.bottom, TRUE);
+            idd_layout_children(d);
             agent_overlay_resize(d->agent_overlay);
             idd_request_render(d, TRUE);
             if (d->size_mode == DISPLAY_SIZE_WINDOW) idd_update_display_size(d, FALSE);
@@ -3789,6 +4097,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             idd_update_display_size(d, FALSE);
             return 0;
         }
+        if (d) idd_layout_children(d);
         break;
 
     case WM_DISPLAYCHANGE:
@@ -3979,7 +4288,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     /* ---- Mouse tracking (events forwarded from render child) ---- */
     case WM_INPUT:
-        if (d && d->relative_mouse && d->input_focused &&
+        if (d && d->relative_mouse && d->input_focused && idd_guest_focused(d) &&
             d->frame_connected && !d->cursor_visible &&
             d->mouse_version >= INPUT_MOUSE_VERSION &&
             GetForegroundWindow() == hwnd) {
@@ -4025,13 +4334,19 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 d->tracking = TRUE;
             }
             d->mouse_in = TRUE;
-            if (!d->relative_mouse && !d->cursor_visible)
-                idd_update_relative_mouse(d);
-
+            /* Absolute first: a guest cursor parked on another guest monitor (a Remote
+               Windows share) reads as hidden here, and capturing it would trap the host
+               pointer while relative motion wanders that other monitor. */
             if (!d->relative_mouse && !d->mouse_sync_pending) {
                 UINT size = (UINT)InterlockedCompareExchange(&d->rendered_size, 0, 0);
-                send_mouse_move(d, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp), size);
+                if (send_mouse_move(d, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp), size) &&
+                    !d->pointer_placed) {
+                    d->pointer_placed = TRUE;
+                    d->relative_after = GetTickCount64() + IDD_RELATIVE_SETTLE_MS;
+                }
             }
+            if (!d->relative_mouse && !d->cursor_visible)
+                idd_update_relative_mouse(d);
         }
         return 0;
 
@@ -4039,6 +4354,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (d) {
             d->mouse_in = FALSE;
             d->tracking = FALSE;
+            d->pointer_placed = FALSE;
             idd_update_relative_mouse(d);
         }
         return 0;
@@ -4129,7 +4445,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             break;  /* Default mode: let the host handle this hotkey. */
         if (d->kbd_hook && d->keyboard_version == INPUT_KEYBOARD_VERSION)
             return 0;  /* The hook already forwarded modifiers passed through to the host. */
-        if (d->input_focused)
+        if (d->input_focused && idd_guest_focused(d))
             idd_forward_key(d, (DWORD)wp, scan, ext, up);
         return 0;
     }

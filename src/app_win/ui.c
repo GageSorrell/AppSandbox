@@ -1,16 +1,19 @@
 /*
- * ui.c - Main window + WebView2 UI bridge.
+ * ui.c - Main window and WinUI manager adapter.
  *
- * Thin UI shell: WebView2 hosting, JSON message dispatch, display windows,
+ * Hosts the manager, dispatches VM commands, and owns the display windows and
  * tray icon. All VM orchestration is in asb_core.c (the core library).
  */
 
 #include "ui.h"
+#include "manager_shell.h"
+#include "ui_json.h"
 #include "asb_core.h"
 #include "asb_events.h"
 #include "api_contract.h"
 #include "headless.h"
 #include "resource.h"
+#include "app_logo.h"
 #include "hcs_vm.h"
 #include "hcn_network.h"
 #include "snapshot.h"
@@ -20,7 +23,6 @@
 #include "remote_windows_host.h"
 #include "remote_windows_proxy.h"
 #include "../../tools/agent/remote_windows_flyout.h"
-#include "webview2_bridge.h"
 #include "display_capabilities_json.h"
 #include "display_resolution_command.h"
 #include "prereq.h"
@@ -47,9 +49,7 @@
 static HWND g_hwnd_main = NULL;
 static HINSTANCE g_hInstance = NULL;
 
-/* Minimum window size */
-static int g_min_width = 0;
-static int g_min_height = 0;
+static AsbManagerShell *g_manager;
 
 /* Display windows (indexed parallel to the library's VM array) */
 static VmDisplay *g_displays[ASB_MAX_VMS];
@@ -59,6 +59,7 @@ static unsigned g_core_subscription;
 static LONG g_refresh_pending;
 static int g_command_depth;
 #define WM_CORE_CHANGED (WM_APP + 32)
+#define WM_MANAGER_READY (WM_APP + 41)
 
 /* Custom window messages */
 #define WM_VM_STATE_CHANGED    (WM_APP + 1)
@@ -70,10 +71,11 @@ static int g_command_depth;
 #define WM_VM_IDD_READY        (WM_APP + 7)
 #define WM_VM_HYPERV_VIDEO_OFF (WM_APP + 12)
 #define WM_VM_REMOVED          (WM_APP + 16)
-#define WM_WEBVIEW2_LOG        (WM_APP + 10)
+#define WM_MANAGER_LOG        (WM_APP + 10)
 #define WM_TRAYICON            (WM_APP + 11)
 #define WM_RW_SELECTOR         (WM_APP + 40)   /* Remote Windows selector state changed (eh6.8) */
 #define TIMER_TRAY_CLICK       0x7E01           /* deferred single left click on the tray icon */
+#define TIMER_TRAY_THEME       0x7E02
 #define WM_SHOW_ALERT          (WM_APP + 15)
 #define WM_VM_SHUTDOWN_TIMEOUT (WM_APP + 9)
 #define WM_PREREQ_DONE        (WM_APP + 17)
@@ -82,11 +84,14 @@ static int g_command_depth;
 /* Tray */
 #define TRAY_CMD_SHOW          1
 #define TRAY_CMD_EXIT          2
+#define TRAY_CMD_SETTINGS      3
 #define TRAY_CMD_CONNECT_BASE  100
 #define TRAY_CMD_SHUTDOWN_BASE 200
 #define TRAY_CMD_STOP_BASE     300
 
 static NOTIFYICONDATAW g_nid;
+static UINT g_tray_logo_resource, g_tray_dpi;
+static BOOL g_tray_version4;
 
 /* UI thread ID for thread-safe log dispatch */
 static DWORD g_ui_thread_id;
@@ -118,6 +123,11 @@ static void send_vm_list(void);
 static void send_full_state(void);
 static void send_adapters(void);
 static void send_templates(void);
+
+static void manager_event(const wchar_t *json)
+{
+    asb_manager_event(g_manager, json);
+}
 
 /* ---- Safe display teardown ---- */
 
@@ -228,6 +238,9 @@ static void reconcile_remote_windows(void)
         config.os_type = vm->os_type;
         config.log = rw_log;
         config.changed = rw_changed;
+        config.taskbar_badge = !vm->taskbar_badge_off;
+        config.badge_grayscale = vm->taskbar_badge_gray;
+        config.round_corners = vm->rw_round_corners;
         g_rw_managers[free_slot] = asb_rw_host_start(&config);
         if (g_rw_managers[free_slot]) g_rw_vm_ids[free_slot] = vm->unique_id;
         else ui_log(L"Remote Windows: sharing manager for \"%s\" could not start.", vm->name);
@@ -480,7 +493,7 @@ static void send_disk_space(const wchar_t *json, BOOL query)
     jb_int(&jb, L"requestId", request_id);
     jb_int(&jb, L"freeGb", free_gb);
     jb_object_end(&jb);
-    /* WebView2 is apartment-bound; deliver the response on the UI thread. */
+    /* XAML is apartment-bound; deliver the response on the UI thread. */
     if (!PostMessageW(g_hwnd_main, WM_DISK_SPACE, 0, (LPARAM)response))
         HeapFree(GetProcessHeap(), 0, response);
     HeapFree(GetProcessHeap(), 0, path);
@@ -563,8 +576,7 @@ static void build_vm_json(JsonBuilder *jb, int i)
 {
     wchar_t disk_directory[MAX_PATH];
     VmInstance *v = asb_vm_instance(asb_vm_get(i));
-    SnapshotTree *st_ = asb_vm_snap_tree(asb_vm_get(i));
-    if (!v || !st_) return;
+    if (!v) return;
 
     jb_object_begin(jb);
     wchar_t id[ASB_TEMPLATE_ID_TEXT_SIZE];
@@ -619,8 +631,19 @@ static void build_vm_json(JsonBuilder *jb, int i)
     jb_int(jb, L"sshState", (v->ssh_key_deployed && v->ssh_state == 2) ? 4 : v->ssh_state);
     jb_bool(jb, L"sshDeployKey", v->ssh_deploy_key);
     jb_bool(jb, L"sshKeyDeployed", v->ssh_key_deployed);
+    jb_bool(jb, L"remoteWindows", hcs_guest_has_remote_windows(v->os_type));
+    jb_bool(jb, L"taskbarBadge", !v->taskbar_badge_off);
+    jb_bool(jb, L"taskbarBadgeGrayscale", v->taskbar_badge_gray);
+    jb_bool(jb, L"roundRemoteWindowCorners", v->rw_round_corners);
+    BOOL show_desktop_info;
+    if (asb_vm_get_show_desktop_info((AsbVm)v, &show_desktop_info))
+        jb_bool(jb, L"showDesktopInfo", show_desktop_info);
 
-    /* Snapshot tree */
+    jb_object_end(jb);
+}
+
+static void write_snapshot_tree(JsonBuilder *jb, VmInstance *v, SnapshotTree *st_)
+{
     {
         int s, b;
         int cur_snap, cur_branch;
@@ -635,11 +658,14 @@ static void build_vm_json(JsonBuilder *jb, int i)
 
             /* Base branches */
             jb_array_begin(jb, L"baseBranches");
+            BOOL first_branch = TRUE;
             for (b = 0; b < st_->base_branch_count; b++) {
                 FILETIME bft;
                 if (!st_->base_branches[b].valid) continue;
-                if (b > 0) jb_append(jb, L",");
+                if (first_branch) first_branch = FALSE;
+                else jb_append(jb, L",");
                 jb_object_begin(jb);
+                jb_int(jb, L"index", b);
                 jb_string(jb, L"name", st_->base_branches[b].friendly_name);
                 if (snapshot_get_branch_time(st_, -2, b, &bft)) {
                     FILETIME lft; SYSTEMTIME st;
@@ -657,6 +683,7 @@ static void build_vm_json(JsonBuilder *jb, int i)
 
             /* Snapshots */
             jb_array_begin(jb, L"snapshots");
+            BOOL first_snap = TRUE;
             for (s = 0; s < st_->count; s++) {
                 FILETIME local_ft;
                 SYSTEMTIME sys_t;
@@ -666,19 +693,24 @@ static void build_vm_json(JsonBuilder *jb, int i)
                 FileTimeToSystemTime(&local_ft, &sys_t);
                 swprintf_s(date_buf, 64, L"%04d-%02d-%02d %02d:%02d",
                     sys_t.wYear, sys_t.wMonth, sys_t.wDay, sys_t.wHour, sys_t.wMinute);
-                if (s > 0) jb_append(jb, L",");
+                if (first_snap) first_snap = FALSE;
+                else jb_append(jb, L",");
                 jb_object_begin(jb);
+                jb_int(jb, L"index", s);
                 jb_string(jb, L"name", st_->nodes[s].name);
                 jb_string(jb, L"date", date_buf);
 
                 {
                     ULONGLONG snap_size = get_file_size_bytes(st_->nodes[s].snap_vhdx);
                     jb_array_begin(jb, L"branches");
+                    first_branch = TRUE;
                     for (b = 0; b < st_->nodes[s].branch_count; b++) {
                         FILETIME bft;
                         if (!st_->nodes[s].branches[b].valid) continue;
-                        if (b > 0) jb_append(jb, L",");
+                        if (first_branch) first_branch = FALSE;
+                        else jb_append(jb, L",");
                         jb_object_begin(jb);
+                        jb_int(jb, L"index", b);
                         jb_string(jb, L"name", st_->nodes[s].branches[b].friendly_name);
                         if (snapshot_get_branch_time(st_, s, b, &bft)) {
                             FILETIME lft; SYSTEMTIME bst;
@@ -701,7 +733,6 @@ static void build_vm_json(JsonBuilder *jb, int i)
         }
     }
 
-    jb_object_end(jb);
 }
 
 static void send_vm_list(void)
@@ -735,7 +766,7 @@ static void send_vm_list(void)
     }
 
     jb_object_end(&jb);
-    webview2_post(buf);
+    manager_event(buf);
 }
 
 static void send_host_info(void)
@@ -747,7 +778,7 @@ static void send_host_info(void)
     jb_string(&jb, L"type", L"hostInfo");
     build_host_info_json(&jb);
     jb_object_end(&jb);
-    webview2_post(buf);
+    manager_event(buf);
 }
 
 /* IF_TYPE constants */
@@ -801,7 +832,7 @@ static void send_adapters(void)
     jb_array_end(&jb);
     jb_int(&jb, L"defaultIndex", def_idx);
     jb_object_end(&jb);
-    webview2_post(buf);
+    manager_event(buf);
 }
 
 static void send_templates(void)
@@ -828,7 +859,7 @@ static void send_templates(void)
     }
     jb_array_end(&jb);
     jb_object_end(&jb);
-    webview2_post(buf);
+    manager_event(buf);
 }
 
 static int CALLBACK disk_folder_browse_callback(HWND hwnd, UINT message, LPARAM lp, LPARAM data)
@@ -848,6 +879,7 @@ static void send_full_state(void)
     jb_init(&jb, buf, ARRAYSIZE(buf));
     jb_object_begin(&jb);
     jb_string(&jb, L"type", L"fullState");
+    jb_string(&jb, L"lastIsoPath", asb_get_last_iso_path());
 
     count = asb_vm_count();
     jb_array_begin(&jb, L"vms");
@@ -910,7 +942,7 @@ static void send_full_state(void)
     }
 
     jb_object_end(&jb);
-    webview2_post(buf);
+    manager_event(buf);
 }
 
 /* ---- UI logging ---- */
@@ -924,21 +956,26 @@ static void ui_log_post(const wchar_t *msg)
     jb_string(&jb, L"type", L"log");
     jb_string(&jb, L"message", msg);
     jb_object_end(&jb);
-    webview2_post(json);
+    manager_event(json);
 }
 
 static void ui_show_alert(const wchar_t *message)
 {
     if (GetCurrentThreadId() == g_ui_thread_id) {
-        wchar_t buf[1024];
-        swprintf_s(buf, 1024, L"{\"type\":\"alert\",\"message\":\"%s\"}", message);
-        webview2_post(buf);
+        wchar_t buf[32768];
+        JsonBuilder jb;
+        jb_init(&jb, buf, ARRAYSIZE(buf));
+        jb_object_begin(&jb);
+        jb_string(&jb, L"type", L"alert");
+        jb_string(&jb, L"message", message);
+        jb_object_end(&jb);
+        manager_event(buf);
     } else if (g_hwnd_main) {
         size_t len = wcslen(message) + 1;
         wchar_t *copy = (wchar_t *)malloc(len * sizeof(wchar_t));
         if (copy) {
             wcscpy_s(copy, len, message);
-            PostMessageW(g_hwnd_main, WM_SHOW_ALERT, 0, (LPARAM)copy);
+            if (!PostMessageW(g_hwnd_main, WM_SHOW_ALERT, 0, (LPARAM)copy)) free(copy);
         }
     }
 }
@@ -1085,17 +1122,55 @@ void ui_display_close(UINT64 id)
 
 /* ---- System tray ---- */
 
+static void tray_sync_theme_timer(void)
+{
+    /* Recheck while monochrome is active even if Explorer's theme broadcast misses this elevated app. */
+    if (app_logo_preference() == APP_LOGO_MONOCHROME)
+        SetTimer(g_nid.hWnd, TIMER_TRAY_THEME, 1000, NULL);
+    else
+        KillTimer(g_nid.hWnd, TIMER_TRAY_THEME);
+}
+
+static void tray_update_logo(DWORD operation)
+{
+    HWND taskbar = FindWindowW(L"Shell_TrayWnd", NULL);
+    UINT dpi = GetDpiForWindow(taskbar ? taskbar : g_nid.hWnd);
+    UINT resource = app_logo_tray_resource();
+    NOTIFYICONDATAW update = g_nid;
+    if (operation == NIM_MODIFY && resource == g_tray_logo_resource && dpi == g_tray_dpi)
+        return;
+    /* The pinned taskbar button shows the same logo (incl. the theme-matched monochrome). */
+    if (resource != g_tray_logo_resource) app_logo_sync_taskbar();
+
+    if (operation == NIM_MODIFY) update.uFlags = NIF_ICON;
+    update.hIcon = app_logo_load_icon(g_hInstance, resource,
+        GetSystemMetricsForDpi(SM_CXSMICON, dpi), GetSystemMetricsForDpi(SM_CYSMICON, dpi));
+    if (!update.hIcon) return;
+
+    if (Shell_NotifyIconW(operation, &update)) {
+        g_tray_logo_resource = resource;
+        g_tray_dpi = dpi;
+        if (operation == NIM_ADD) {
+            update.uVersion = NOTIFYICON_VERSION_4;
+            g_tray_version4 = Shell_NotifyIconW(NIM_SETVERSION, &update);
+        }
+    }
+    DestroyIcon(update.hIcon);
+}
+
 static void tray_add(HWND hwnd)
 {
     ZeroMemory(&g_nid, sizeof(g_nid));
     g_nid.cbSize = sizeof(g_nid);
     g_nid.hWnd = hwnd;
     g_nid.uID = 1;
-    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
     g_nid.uCallbackMessage = WM_TRAYICON;
-    g_nid.hIcon = LoadIconW(g_hInstance, MAKEINTRESOURCEW(IDI_APPSANDBOX));
     wcscpy_s(g_nid.szTip, 128, L"App Sandbox");
-    Shell_NotifyIconW(NIM_ADD, &g_nid);
+    g_tray_logo_resource = 0;
+    g_tray_version4 = FALSE;
+    tray_update_logo(NIM_ADD);
+    tray_sync_theme_timer();
     /* eh6.8: recreate the icon when Explorer restarts (an elevated window must allow the message). */
     if (!g_taskbar_created) g_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     if (g_taskbar_created) ChangeWindowMessageFilterEx(hwnd, g_taskbar_created, MSGFLT_ALLOW, NULL);
@@ -1282,6 +1357,7 @@ static void tray_show_menu(HWND hwnd)
     g_tray_item_count = 0;
 
     tray_append(menu, TRAY_CMD_SHOW, L"Show App Sandbox", FALSE, FALSE, FALSE);
+    tray_append(menu, TRAY_CMD_SETTINGS, L"Settings", FALSE, FALSE, FALSE);
     tray_append(menu, 0,             NULL,                TRUE,  FALSE, FALSE);
 
     for (i = 0; i < count; i++) {
@@ -1297,7 +1373,18 @@ static void tray_show_menu(HWND hwnd)
 
     tray_append(menu, TRAY_CMD_EXIT, L"Exit", FALSE, FALSE, FALSE);
 
-    GetCursorPos(&pt);
+    if (g_tray_version4) {
+        NOTIFYICONIDENTIFIER id = { sizeof(id), hwnd, g_nid.uID, {0} };
+        RECT anchor;
+        if (SUCCEEDED(Shell_NotifyIconGetRect(&id, &anchor))) {
+            pt.x = (anchor.left + anchor.right) / 2;
+            pt.y = anchor.top;
+        } else {
+            GetCursorPos(&pt);
+        }
+    } else {
+        GetCursorPos(&pt);
+    }
     SetForegroundWindow(hwnd);
 
     hook = SetWindowsHookExW(WH_CALLWNDPROC, tray_menu_hook_proc,
@@ -1309,6 +1396,10 @@ static void tray_show_menu(HWND hwnd)
     if (cmd == TRAY_CMD_SHOW) {
         ShowWindow(hwnd, SW_RESTORE);
         SetForegroundWindow(hwnd);
+    } else if (cmd == TRAY_CMD_SETTINGS) {
+        ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+        asb_manager_settings(g_manager);
     } else if (cmd == TRAY_CMD_EXIT) {
         DestroyWindow(hwnd);
     } else if (cmd >= TRAY_CMD_STOP_BASE) {
@@ -1359,7 +1450,7 @@ static DWORD WINAPI enable_feature_thread(LPVOID param)
     return 0;
 }
 
-/* ---- WebView2 message dispatch ---- */
+/* ---- In-process manager commands ---- */
 
 static BOOL json_vm_index(const wchar_t *json, int *idx)
 {
@@ -1381,17 +1472,17 @@ static void send_display_capabilities(void)
     HRESULT hr = display_capabilities_json(&caps, &json);
     asb_free_host_display_capabilities(&caps);
     if (SUCCEEDED(hr)) {
-        webview2_post(json);
+        manager_event(json);
         free(json);
     } else {
         wchar_t failure[192];
         swprintf_s(failure, ARRAYSIZE(failure),
             L"{\"type\":\"displayCapabilities\",\"ok\":false,\"errorCode\":%ld,\"monitors\":[],\"presets\":[]}", hr);
-        webview2_post(failure);
+        manager_event(failure);
     }
 }
 
-static void handle_webview2_message(const wchar_t *json)
+static void handle_manager_command(const wchar_t *json)
 {
     wchar_t action[64] = { 0 };
 
@@ -1399,11 +1490,8 @@ static void handle_webview2_message(const wchar_t *json)
         return;
 
     if (wcscmp(action, L"uiReady") == 0) {
-        /* JS has loaded and registered its message listener; deliver any
-         * messages queued before WebView2 was ready (e.g. early ui_log lines). */
-        webview2_flush_queue();
         if (!prereq_check_all()) {
-            webview2_post(L"{\"type\":\"prereqRequired\"}");
+            manager_event(L"{\"type\":\"prereqRequired\"}");
             return;
         }
         g_prereq_ok = TRUE;
@@ -1411,13 +1499,28 @@ static void handle_webview2_message(const wchar_t *json)
         if (!asb_api_start(g_hInstance, g_hwnd_main))
             ui_show_alert(L"The local API could not start. See headless.log for details.");
         send_full_state();
+    } else if (wcscmp(action, L"hideToTray") == 0) {
+        BOOL remember = FALSE;
+        if (json_get_bool(json, L"remember", &remember) && remember) {
+            asb_set_suppress_tray_warn(TRUE);
+            asb_save();
+        }
+        ShowWindow(g_hwnd_main, SW_HIDE);
+    } else if (wcscmp(action, L"setLogo") == 0) {
+        int logo;
+        if (json_get_int(json, L"logo", &logo) &&
+            app_logo_set_preference((AppLogo)logo) == ERROR_SUCCESS) {
+            tray_update_logo(NIM_MODIFY);
+            tray_sync_theme_timer();
+        } else ui_show_alert(L"The logo preference could not be saved.");
+        asb_manager_logo(g_manager, app_logo_preference());
     } else if (wcscmp(action, L"getDisplaySettings") == 0) {
         send_vm_list();
     } else if (wcscmp(action, L"getDisplayCapabilities") == 0) {
         send_display_capabilities();
     } else if (wcscmp(action, L"createVm") == 0) {
         if (!g_prereq_ok) {
-            webview2_post(g_prereq_reboot_pending
+            manager_event(g_prereq_reboot_pending
                 ? L"{\"type\":\"prereqReboot\"}"
                 : L"{\"type\":\"prereqRequired\"}");
             return;
@@ -1468,6 +1571,7 @@ static void handle_webview2_message(const wchar_t *json)
         }
         if (!json_get_string(json, L"diskDirectory", disk_buf, MAX_PATH + 1) &&
             json_has_key(json, L"diskDirectory")) {
+            SecureZeroMemory(pass_buf, sizeof(pass_buf));
             ui_show_alert(L"Disk folder is invalid or too long.");
             return;
         }
@@ -1510,12 +1614,17 @@ static void handle_webview2_message(const wchar_t *json)
                 return;
             }
         }
-        asb_vm_create(&cfg);
+        HRESULT create_result = asb_vm_create(&cfg);
         SecureZeroMemory(pass_buf, sizeof(pass_buf));
         send_vm_list();
+        if (SUCCEEDED(create_result)) manager_event(L"{\"type\":\"createFinished\"}");
+        else {
+            ui_log(L"Sandbox creation failed (0x%08X).", create_result);
+            ui_show_alert(L"Sandbox creation failed. See Activity for details.");
+        }
     } else if (wcscmp(action, L"startVm") == 0) {
         if (!g_prereq_ok) {
-            webview2_post(g_prereq_reboot_pending
+            manager_event(g_prereq_reboot_pending
                 ? L"{\"type\":\"prereqReboot\"}"
                 : L"{\"type\":\"prereqRequired\"}");
             return;
@@ -1652,7 +1761,12 @@ static void handle_webview2_message(const wchar_t *json)
             json_get_string(json, L"field", field, 64) &&
             json_get_string(json, L"value", value, 256)) {
             AsbVm vm = asb_vm_get(idx);
-            if (asb_vm_is_running(vm) || asb_vm_is_building(vm)) {
+            if (wcscmp(field, L"showDesktopInfo") == 0) {
+                BOOL enabled = wcscmp(value, L"true") == 0;
+                if ((!enabled && wcscmp(value, L"false") != 0) ||
+                    FAILED(asb_vm_set_show_desktop_info(vm, enabled)))
+                    ui_show_alert(L"The desktop information setting could not be saved.");
+            } else if (asb_vm_is_running(vm) || asb_vm_is_building(vm)) {
                 ui_show_alert(L"VM settings can only be changed when the VM is stopped and its disk build has finished.");
             } else {
                 HRESULT hr = E_INVALIDARG;
@@ -1671,6 +1785,19 @@ static void handle_webview2_message(const wchar_t *json)
                     if (!error) hr = asb_vm_set_gpu_selection(vm, mode, gpu_id);
                 }
                 else if (wcscmp(field, L"networkMode") == 0) hr = asb_vm_set_network(vm, _wtoi(value));
+                else if (wcscmp(field, L"taskbarBadge") == 0 || wcscmp(field, L"taskbarBadgeGrayscale") == 0) {
+                    VmInstance *inst = asb_vm_instance(vm);
+                    BOOL on = wcscmp(value, L"true") == 0;
+                    if (inst && (on || wcscmp(value, L"false") == 0))
+                        hr = wcscmp(field, L"taskbarBadge") == 0
+                            ? asb_vm_set_taskbar_badge(vm, on, inst->taskbar_badge_gray)
+                            : asb_vm_set_taskbar_badge(vm, !inst->taskbar_badge_off, on);
+                }
+                else if (wcscmp(field, L"roundRemoteWindowCorners") == 0) {
+                    BOOL on = wcscmp(value, L"true") == 0;
+                    if (on || wcscmp(value, L"false") == 0)
+                        hr = asb_vm_set_remote_windows_round_corners(vm, on);
+                }
                 if (FAILED(hr)) ui_show_alert(error ? error : L"VM configuration could not be updated.");
                 else asb_save();
             }
@@ -1709,7 +1836,7 @@ static void handle_webview2_message(const wchar_t *json)
                 jb_string(&jb, L"type", L"diskDirectoryBrowseResult");
                 jb_string(&jb, L"path", path);
                 jb_object_end(&jb);
-                webview2_post(json_buf);
+                manager_event(json_buf);
             }
             CoTaskMemFree(selection);
         }
@@ -1732,27 +1859,50 @@ static void handle_webview2_message(const wchar_t *json)
             jb_string(&jb, L"type", L"browseResult");
             jb_string(&jb, L"path", file);
             jb_object_end(&jb);
-            webview2_post(json_buf);
+            manager_event(json_buf);
         }
+    } else if (wcscmp(action, L"getSnapshots") == 0) {
+        int idx;
+        if (!json_vm_index(json, &idx)) return;
+        AsbVm vm = asb_vm_get(idx);
+        SnapshotTree *tree = asb_vm_snap_tree(vm);
+        /* One VM can contain up to 584 named branch and snapshot entries. */
+        size_t capacity = (MAX_SNAPSHOTS + 1) * (MAX_BRANCHES + 1) * 1024;
+        wchar_t *buffer = tree ? malloc(capacity * sizeof(*buffer)) : NULL;
+        if (!buffer) {
+            ui_show_alert(L"Snapshot information could not be loaded.");
+            return;
+        }
+        JsonBuilder jb;
+        jb_init(&jb, buffer, capacity);
+        jb_object_begin(&jb);
+        jb_string(&jb, L"type", L"snapshots");
+        write_snapshot_tree(&jb, asb_vm_instance(vm), tree);
+        jb_object_end(&jb);
+        manager_event(buffer);
+        free(buffer);
     } else if (wcscmp(action, L"snapTake") == 0) {
         int vi;
         wchar_t sname[128] = {0};
         if (json_vm_index(json, &vi)) {
             json_get_string(json, L"name", sname, 128);
-            asb_snap_take(asb_vm_get(vi), sname);
+            if (FAILED(asb_snap_take(asb_vm_get(vi), sname)))
+                ui_show_alert(L"The snapshot could not be created.");
             send_vm_list();
         }
     } else if (wcscmp(action, L"snapDelete") == 0) {
         int vi, si;
         if (json_vm_index(json, &vi) && json_get_int(json, L"snapIndex", &si)) {
-            asb_snap_delete(asb_vm_get(vi), si);
+            if (FAILED(asb_snap_delete(asb_vm_get(vi), si)))
+                ui_show_alert(L"The snapshot could not be deleted.");
             send_vm_list();
         }
     } else if (wcscmp(action, L"snapDeleteBranch") == 0) {
         int vi, si, bi;
         if (json_vm_index(json, &vi) && json_get_int(json, L"snapIndex", &si) &&
             json_get_int(json, L"branchIndex", &bi)) {
-            asb_snap_delete_branch(asb_vm_get(vi), si, bi);
+            if (FAILED(asb_snap_delete_branch(asb_vm_get(vi), si, bi)))
+                ui_show_alert(L"The branch could not be deleted.");
             send_vm_list();
         }
     } else if (wcscmp(action, L"snapRename") == 0) {
@@ -1761,42 +1911,22 @@ static void handle_webview2_message(const wchar_t *json)
         if (json_vm_index(json, &vi) && json_get_int(json, L"snapIndex", &si) &&
             json_get_string(json, L"name", new_name, 128)) {
             json_get_int(json, L"branchIndex", &bi);
-            asb_snap_rename(asb_vm_get(vi), si, bi, new_name);
+            if (FAILED(asb_snap_rename(asb_vm_get(vi), si, bi, new_name)))
+                ui_show_alert(L"The selected snapshot or branch could not be renamed.");
             send_vm_list();
         }
     } else if (wcscmp(action, L"enableFeature") == 0) {
         HANDLE h = CreateThread(NULL, 0, enable_feature_thread, NULL, 0, NULL);
         if (h) CloseHandle(h);
+        else manager_event(L"{\"type\":\"prereqResult\",\"ok\":false,\"reboot\":false}");
     } else if (wcscmp(action, L"enableFeatureReboot") == 0) {
-        prereq_reboot();
+        if (!prereq_reboot()) ui_show_alert(L"Windows could not be restarted. Restart it from the Start menu.");
     } else if (wcscmp(action, L"getState") == 0) {
         send_full_state();
-    } else if (wcscmp(action, L"setMinSize") == 0) {
-        int cw = 0, ch = 0;
-        json_get_int(json, L"width", &cw);
-        json_get_int(json, L"height", &ch);
-        if (cw > 0 && ch > 0) {
-            RECT rc = { 0, 0, cw, ch };
-            RECT wr;
-            AdjustWindowRectEx(&rc, WS_OVERLAPPEDWINDOW, FALSE, 0);
-            g_min_width = rc.right - rc.left;
-            g_min_height = rc.bottom - rc.top;
-            GetWindowRect(g_hwnd_main, &wr);
-            {
-                int cur_w = wr.right - wr.left;
-                int cur_h = wr.bottom - wr.top;
-                if (cur_w < g_min_width || cur_h < g_min_height) {
-                    SetWindowPos(g_hwnd_main, NULL, 0, 0,
-                        cur_w < g_min_width ? g_min_width : cur_w,
-                        cur_h < g_min_height ? g_min_height : cur_h,
-                        SWP_NOMOVE | SWP_NOZORDER);
-                }
-            }
-        }
     }
 }
 
-/* ---- Library callbacks (bridge library events → UI thread) ---- */
+/* ---- Core events delivered on the UI thread ---- */
 
 static void CALLBACK ui_log_callback(const wchar_t *message, void *user_data)
 {
@@ -1808,7 +1938,7 @@ static void CALLBACK ui_log_callback(const wchar_t *message, void *user_data)
         wchar_t *copy = (wchar_t *)malloc(len * sizeof(wchar_t));
         if (copy) {
             wcscpy_s(copy, len, message);
-            PostMessageW(g_hwnd_main, WM_WEBVIEW2_LOG, 0, (LPARAM)copy);
+            if (!PostMessageW(g_hwnd_main, WM_MANAGER_LOG, 0, (LPARAM)copy)) free(copy);
         }
     }
 }
@@ -1825,7 +1955,7 @@ static void ui_core_event(const CoreVmEvent *event, void *context)
     } else ui_refresh_from_core();
 }
 
-static void on_webview2_message(const wchar_t *json)
+static void on_manager_command(const wchar_t *json)
 {
     if (g_command_depth || asb_api_busy()) {
         ui_show_alert(L"Another VM operation is in progress. Please try again when it finishes.");
@@ -1833,7 +1963,7 @@ static void on_webview2_message(const wchar_t *json)
     }
     ++g_command_depth;
     reconcile_displays();
-    handle_webview2_message(json);
+    handle_manager_command(json);
     --g_command_depth;
     ui_refresh_from_core();
 }
@@ -1844,14 +1974,11 @@ HWND ui_create_main_window(HINSTANCE hInstance, int nCmdShow)
 {
     WNDCLASSEXW wc;
     HWND hwnd;
-    BOOL dark = TRUE;
-
     g_ui_thread_id = GetCurrentThreadId();
     g_hInstance = hInstance;
+    app_logo_load_preference();
     g_is_home_edition = detect_home_edition();
     asb_set_hinstance(hInstance);
-
-    g_core_subscription = asb_events_subscribe(ui_core_event, NULL);
 
     ZeroMemory(&wc, sizeof(wc));
     wc.cbSize        = sizeof(wc);
@@ -1859,7 +1986,6 @@ HWND ui_create_main_window(HINSTANCE hInstance, int nCmdShow)
     wc.lpfnWndProc   = main_wnd_proc;
     wc.hInstance     = hInstance;
     wc.hCursor       = LoadCursorW(NULL, IDC_ARROW);
-    wc.hbrBackground = CreateSolidBrush(RGB(30, 30, 30));
     wc.lpszClassName = L"AppSandbox_Main";
     wc.hIcon         = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APPSANDBOX));
 
@@ -1872,12 +1998,22 @@ HWND ui_create_main_window(HINSTANCE hInstance, int nCmdShow)
         CW_USEDEFAULT, CW_USEDEFAULT, 1575, 900,
         NULL, NULL, hInstance, NULL);
 
-    if (!hwnd)
-        return NULL;
+    if (!hwnd) return NULL;
 
-    DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+    g_manager = asb_manager_attach(hwnd, on_manager_command, app_logo_preference());
+    if (!g_manager) {
+        DestroyWindow(hwnd);
+        return NULL;
+    }
 
     g_hwnd_main = hwnd;
+    g_core_subscription = asb_events_subscribe(ui_core_event, NULL);
+    hcs_set_monitor_hwnd(hwnd);
+    vm_agent_set_hwnd(hwnd);
+    asb_idd_probe_set_hwnd(hwnd);
+    app_logo_attach(hwnd);
+    tray_add(hwnd);
+    PostMessageW(hwnd, WM_MANAGER_READY, 0, 0);
     ShowWindow(hwnd, nCmdShow);
     UpdateWindow(hwnd);
 
@@ -1890,29 +2026,28 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
 
-    case WM_CREATE:
-        hcs_set_monitor_hwnd(hwnd);
-        vm_agent_set_hwnd(hwnd);
-        asb_idd_probe_set_hwnd(hwnd);
-        webview2_set_message_callback(on_webview2_message);
-        if (!webview2_init(hwnd, g_hInstance)) {
-            MessageBoxW(hwnd, L"WebView2 initialization failed.\nPlease install Microsoft Edge WebView2 Runtime.",
-                        L"App Sandbox", MB_ICONERROR);
-        }
-        tray_add(hwnd);
+    case WM_MANAGER_READY:
+        on_manager_command(L"{\"action\":\"uiReady\"}");
+        send_display_capabilities();
         return 0;
 
     case WM_DEVICECHANGE:
         if (wp != DBT_DEVNODES_CHANGED) break;
-        if (webview2_is_ready()) send_display_capabilities();
+        if (g_prereq_ok) send_display_capabilities();
         return 0;
 
     case WM_DISPLAYCHANGE:
-        if (webview2_is_ready()) send_display_capabilities();
+        tray_update_logo(NIM_MODIFY);
+        if (g_prereq_ok) send_display_capabilities();
         return 0;
 
+    case WM_SETTINGCHANGE:
+    case WM_THEMECHANGED:
+        tray_update_logo(NIM_MODIFY);
+        break;
+
     case WM_SIZE:
-        webview2_resize(hwnd);
+        asb_manager_resize(g_manager);
         return 0;
 
     case WM_MEASUREITEM:
@@ -1932,8 +2067,10 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_GETMINMAXINFO:
     {
         MINMAXINFO *mmi = (MINMAXINFO *)lp;
-        if (g_min_width > 0)  mmi->ptMinTrackSize.x = g_min_width;
-        if (g_min_height > 0) mmi->ptMinTrackSize.y = g_min_height;
+        UINT dpi = GetDpiForWindow(hwnd);
+        if (!dpi) dpi = USER_DEFAULT_SCREEN_DPI;
+        mmi->ptMinTrackSize.x = MulDiv(480, dpi, USER_DEFAULT_SCREEN_DPI);
+        mmi->ptMinTrackSize.y = MulDiv(420, dpi, USER_DEFAULT_SCREEN_DPI);
         return 0;
     }
 
@@ -2036,6 +2173,25 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
 
+    /* Viewer Power menu (AppSandbox-kco.2): the same sequence as the shutdownVm/stopVm actions. */
+    case WM_VM_DISPLAY_POWER:
+    {
+        VmInstance *inst = asb_find_vm_by_id((UINT64)lp);
+        if (inst && (wp == VM_DISPLAY_POWER_SHUTDOWN || wp == VM_DISPLAY_POWER_STOP)) {
+            int i, count = asb_vm_count();
+            for (i = 0; i < count; i++) {
+                if (asb_vm_instance(asb_vm_get(i)) != inst) continue;
+                safe_destroy_rdp(i);
+                safe_destroy_idd(i);
+                if (wp == VM_DISPLAY_POWER_STOP) asb_vm_stop(asb_vm_get(i));
+                else asb_vm_shutdown(asb_vm_get(i));
+                send_vm_list();
+                break;
+            }
+        }
+        return 0;
+    }
+
     case WM_VM_SHUTDOWN_TIMEOUT:
     {
         VmInstance *inst = asb_find_vm_by_id((UINT64)lp);
@@ -2063,7 +2219,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
 
-    case WM_WEBVIEW2_LOG:
+    case WM_MANAGER_LOG:
     {
         wchar_t *log_text = (wchar_t *)lp;
         if (log_text) { ui_log_post(log_text); free(log_text); }
@@ -2074,7 +2230,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         wchar_t *response = (wchar_t *)lp;
         if (response) {
-            webview2_post(response);
+            manager_event(response);
             HeapFree(GetProcessHeap(), 0, response);
         }
         return 0;
@@ -2085,7 +2241,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         wchar_t buf[128];
         _snwprintf_s(buf, 128, _TRUNCATE,
             L"{\"type\":\"prereqProgress\",\"pct\":%d}", (int)wp);
-        webview2_post(buf);
+        manager_event(buf);
         return 0;
     }
 
@@ -2096,16 +2252,16 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (ok && !reboot_required) {
             /* Feature enabled, no reboot needed - initialize now */
             g_prereq_ok = TRUE;
-            webview2_post(L"{\"type\":\"prereqResult\",\"ok\":true,\"reboot\":false}");
+            manager_event(L"{\"type\":\"prereqResult\",\"ok\":true,\"reboot\":false}");
             asb_init();
             if (!asb_api_start(g_hInstance, g_hwnd_main))
                 ui_show_alert(L"The local API could not start. See headless.log for details.");
             send_full_state();
         } else if (ok && reboot_required) {
             g_prereq_reboot_pending = TRUE;
-            webview2_post(L"{\"type\":\"prereqResult\",\"ok\":true,\"reboot\":true}");
+            manager_event(L"{\"type\":\"prereqResult\",\"ok\":true,\"reboot\":true}");
         } else {
-            webview2_post(L"{\"type\":\"prereqResult\",\"ok\":false,\"reboot\":false}");
+            manager_event(L"{\"type\":\"prereqResult\",\"ok\":false,\"reboot\":false}");
         }
         return 0;
     }
@@ -2117,11 +2273,21 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
 
-    case WM_TRAYICON:
+    case WM_TRAYICON: {
+        UINT event = LOWORD(lp);
         if (g_command_depth || asb_api_busy()) return 0;
+        if (g_tray_version4) {
+            if (event == WM_RBUTTONUP) return 0; /* The shell also sends WM_CONTEXTMENU. */
+            if (event == WM_CONTEXTMENU) event = WM_RBUTTONUP;
+            if (event == NIN_KEYSELECT) {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+                return 0;
+            }
+        }
         /* eh6.8: a single left click (deferred by the double-click time) opens the Remote Windows
            selector; double click and the right-click menu keep their actions. */
-        switch (asb_rw_tray_event(&g_tray_clicks, (UINT)lp, GetTickCount64(), GetDoubleClickTime())) {
+        switch (asb_rw_tray_event(&g_tray_clicks, event, GetTickCount64(), GetDoubleClickTime())) {
         case ASB_RW_TRAY_ARM:
             SetTimer(hwnd, TIMER_TRAY_CLICK, GetDoubleClickTime(), NULL);
             break;
@@ -2141,8 +2307,13 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             break;
         }
         return 0;
+    }
 
     case WM_TIMER:
+        if (wp == TIMER_TRAY_THEME) {
+            tray_update_logo(NIM_MODIFY);
+            return 0;
+        }
         if (wp == TIMER_TRAY_CLICK) {
             KillTimer(hwnd, TIMER_TRAY_CLICK);
             if (asb_rw_tray_timer(&g_tray_clicks, GetTickCount64()) == ASB_RW_TRAY_OPEN &&
@@ -2165,40 +2336,8 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (asb_vm_is_running(asb_vm_get(i))) { has_running = TRUE; break; }
         }
         if (has_running) {
-            if (!asb_get_suppress_tray_warn()) {
-                int btn = 0;
-                BOOL checked = FALSE;
-                TASKDIALOGCONFIG tdc;
-                TASKDIALOG_BUTTON buttons[2];
-
-                buttons[0].nButtonID = IDOK;
-                buttons[0].pszButtonText = L"Minimize to Tray";
-                buttons[1].nButtonID = IDCANCEL;
-                buttons[1].pszButtonText = L"Cancel";
-
-                ZeroMemory(&tdc, sizeof(tdc));
-                tdc.cbSize = sizeof(tdc);
-                tdc.hwndParent = hwnd;
-                tdc.pszWindowTitle = L"App Sandbox";
-                tdc.pszMainIcon = TD_INFORMATION_ICON;
-                tdc.pszMainInstruction = L"VMs are still running";
-                tdc.pszContent = L"App Sandbox will minimize to the system tray.\n"
-                                 L"Your VMs will continue running in the background.\n\n"
-                                 L"Click the tray icon to manage VMs or exit.";
-                tdc.pszVerificationText = L"Don't show this again";
-                tdc.cButtons = 2;
-                tdc.pButtons = buttons;
-                tdc.nDefaultButton = IDOK;
-
-                if (FAILED(TaskDialogIndirect(&tdc, &btn, NULL, &checked)) || btn != IDOK)
-                    return 0;
-
-                if (checked) {
-                    asb_set_suppress_tray_warn(TRUE);
-                    asb_save();
-                }
-            }
-            ShowWindow(hwnd, SW_HIDE);
+            if (asb_get_suppress_tray_warn()) ShowWindow(hwnd, SW_HIDE);
+            else asb_manager_confirm_tray(g_manager);
             return 0;
         }
         DestroyWindow(hwnd);
@@ -2208,11 +2347,13 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_DESTROY:
     {
         int i;
+        if (!g_manager) return 0;
         asb_api_stop();
         asb_events_unsubscribe(g_core_subscription);
         g_core_subscription = 0;
         tray_remove();
-        webview2_cleanup();
+        asb_manager_close(g_manager);
+        g_manager = NULL;
         for (i = 0; i < ASB_MAX_VMS; i++) {
             safe_destroy_rdp(i);
             safe_destroy_idd(i);

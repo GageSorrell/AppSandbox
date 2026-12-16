@@ -23,6 +23,13 @@
     <ProjectGuid>{8A7B6C5D-4E3F-2A1B-9C8D-7E6F5A4B3C2D}</ProjectGuid>
     <RootNamespace>AppSandbox</RootNamespace>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <WindowsAppSdkBootstrapInitialize>false</WindowsAppSdkBootstrapInitialize>
+    <WindowsAppSdkDeploymentManagerInitialize>false</WindowsAppSdkDeploymentManagerInitialize>
+    <WindowsAppSdkUndockedRegFreeWinRTInitialize>false</WindowsAppSdkUndockedRegFreeWinRTInitialize>
+    <DisableWindowsAppSDKMLAutoInitialize>true</DisableWindowsAppSDKMLAutoInitialize>
+    <CppWinRTEnableLegacyCoroutines>false</CppWinRTEnableLegacyCoroutines>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|ARM64'" Label="Configuration">
@@ -98,7 +105,7 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <UACExecutionLevel>RequireAdministrator</UACExecutionLevel>
       <AdditionalLibraryDirectories>$(OutDir)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>appsandbox_core.lib;comdlg32.lib;d3d11.lib;dxgi.lib;d3dcompiler.lib;dxguid.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>appsandbox_core.lib;comdlg32.lib;d3d11.lib;dxgi.lib;d3dcompiler.lib;dxguid.lib;ole32.lib;d2d1.lib;dwrite.lib;uxtheme.lib;windowscodecs.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <PostBuildEvent>
       <Command>xcopy /Y /I /E "$(SolutionDir)release\resources" "$(OutDir)resources"
@@ -125,7 +132,7 @@ xcopy /Y /I "$(SolutionDir)tools\win-mesa-gl\prebuilt\arm64\*.dll" "$(OutDir)res
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <UACExecutionLevel>RequireAdministrator</UACExecutionLevel>
       <AdditionalLibraryDirectories>$(OutDir)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>appsandbox_core.lib;comdlg32.lib;d3d11.lib;dxgi.lib;d3dcompiler.lib;dxguid.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>appsandbox_core.lib;comdlg32.lib;d3d11.lib;dxgi.lib;d3dcompiler.lib;dxguid.lib;ole32.lib;d2d1.lib;dwrite.lib;uxtheme.lib;windowscodecs.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <PostBuildEvent>
       <Command>xcopy /Y /I /E "$(SolutionDir)release\resources" "$(OutDir)resources"
@@ -156,7 +163,7 @@ xcopy /Y /I "$(SolutionDir)tools\win-mesa-gl\prebuilt\x64\*.dll" "$(OutDir)resou
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <UACExecutionLevel>RequireAdministrator</UACExecutionLevel>
       <AdditionalLibraryDirectories>$(OutDir)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>appsandbox_core.lib;comdlg32.lib;d3d11.lib;dxgi.lib;d3dcompiler.lib;dxguid.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>appsandbox_core.lib;comdlg32.lib;d3d11.lib;dxgi.lib;d3dcompiler.lib;dxguid.lib;ole32.lib;d2d1.lib;dwrite.lib;uxtheme.lib;windowscodecs.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <PostBuildEvent>
       <Command>xcopy /Y /I /E "$(SolutionDir)release\resources" "$(OutDir)resources"
@@ -187,7 +194,7 @@ xcopy /Y /I "$(SolutionDir)tools\win-mesa-gl\prebuilt\arm64\*.dll" "$(OutDir)res
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <UACExecutionLevel>RequireAdministrator</UACExecutionLevel>
       <AdditionalLibraryDirectories>$(OutDir)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>appsandbox_core.lib;comdlg32.lib;d3d11.lib;dxgi.lib;d3dcompiler.lib;dxguid.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>appsandbox_core.lib;comdlg32.lib;d3d11.lib;dxgi.lib;d3dcompiler.lib;dxguid.lib;ole32.lib;d2d1.lib;dwrite.lib;uxtheme.lib;windowscodecs.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <PostBuildEvent>
       <Command>xcopy /Y /I /E "$(SolutionDir)release\resources" "$(OutDir)resources"
@@ -200,12 +207,29 @@ xcopy /Y /I "$(SolutionDir)tools\win-mesa-gl\prebuilt\x64\*.dll" "$(OutDir)resou
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="src\app_win\main.c" />
+    <ClCompile Include="src\app_win\winui_host.cpp">
+      <CompileAs>CompileAsCpp</CompileAs>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="src\app_win\app_logo.c" />
+    <ClCompile Include="src\app_win\manager_shell.cpp">
+      <CompileAs>CompileAsCpp</CompileAs>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="src\app_win\ui.c" />
+    <ClCompile Include="src\app_win\ui_json.c" />
     <ClCompile Include="src\app_win\display_capabilities_json.c" />
     <ClCompile Include="src\app_win\display_resolution_command.c" />
     <ClCompile Include="src\backend_win\vm_display.c" />
     <ClCompile Include="src\backend_win\vm_display_idd.c" />
     <ClCompile Include="src\backend_win\agent_overlay.c" />
+    <ClCompile Include="src\backend_win\viewer_chrome.cpp">
+      <CompileAs>CompileAsCpp</CompileAs>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="src\backend_win\gpu_broker.c" />
     <ClCompile Include="src\backend_win\remote_windows_frames_host.c" />
     <ClCompile Include="src\backend_win\remote_windows_session.c" />
@@ -217,9 +241,13 @@ xcopy /Y /I "$(SolutionDir)tools\win-mesa-gl\prebuilt\x64\*.dll" "$(OutDir)resou
       <LanguageStandard>stdcpp20</LanguageStandard>
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
+    <ClCompile Include="src\backend_win\remote_windows_badge.cpp">
+      <CompileAs>CompileAsCpp</CompileAs>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="tools\transport\asb_rw_frames.c" />
     <ClCompile Include="tools\transport\asb_remote_windows.c" />
-    <ClCompile Include="src\app_win\webview2_bridge.c" />
     <ClCompile Include="src\app_win\headless.c" />
     <ClCompile Include="src\core\api_operations.c" />
     <ClCompile Include="src\core\api_json.c" />
@@ -229,12 +257,15 @@ xcopy /Y /I "$(SolutionDir)tools\win-mesa-gl\prebuilt\x64\*.dll" "$(OutDir)resou
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\app_win\resource.h" />
+    <ClInclude Include="src\app_win\winui_host.h" />
+    <ClInclude Include="src\app_win\app_logo.h" />
     <ClInclude Include="src\app_win\ui.h" />
     <ClInclude Include="src\app_win\display_capabilities_json.h" />
     <ClInclude Include="src\app_win\display_resolution_command.h" />
     <ClInclude Include="src\backend_win\asb_core.h" />
     <ClInclude Include="src\backend_win\asb_display.h" />
-    <ClInclude Include="src\app_win\webview2_bridge.h" />
+    <ClInclude Include="src\app_win\manager_shell.h" />
+    <ClInclude Include="src\app_win\ui_json.h" />
     <ClInclude Include="src\app_win\headless.h" />
     <ClInclude Include="src\backend_win\hcs_vm.h" />
     <ClInclude Include="src\backend_win\hcn_network.h" />
@@ -246,6 +277,7 @@ xcopy /Y /I "$(SolutionDir)tools\win-mesa-gl\prebuilt\x64\*.dll" "$(OutDir)resou
     <ClInclude Include="src\backend_win\fullscreen_request.h" />
     <ClInclude Include="tools\transport\asb_display_resize.h" />
     <ClInclude Include="src\backend_win\agent_overlay.h" />
+    <ClInclude Include="src\backend_win\viewer_chrome.h" />
     <ClInclude Include="src\backend_win\dcomp_c.h" />
     <ClInclude Include="src\backend_win\gpu_broker.h" />
     <ClInclude Include="src\backend_win\remote_windows_frames_host.h" />
@@ -254,12 +286,27 @@ xcopy /Y /I "$(SolutionDir)tools\win-mesa-gl\prebuilt\x64\*.dll" "$(OutDir)resou
     <ClInclude Include="src\backend_win\vm_integration.h" />
     <ClInclude Include="tools\agent\remote_windows_flyout.h" />
     <ClInclude Include="src\backend_win\remote_windows_proxy.h" />
+    <ClInclude Include="src\backend_win\remote_windows_badge.h" />
     <ClInclude Include="tools\transport\asb_rw_frames.h" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="src\app_win\appsandbox.rc" />
   </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="[2.7.0]" />
+    <PackageReference Include="Microsoft.Windows.CppWinRT" Version="[2.0.230706.1]" />
+  </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="WriteWinUIRuntimeFileList" AfterTargets="Build">
+    <ItemGroup>
+      <_AsbWinUIRuntime Include="@(MicrosoftWindowsAppSDKFiles->'%(RecursiveDir)%(Filename)%(Extension)');
+                               @(MicrosoftWindowsAppSDKFilesRes->'%(RecursiveDir)%(Filename)%(Extension)')" />
+      <_AsbWinUIRuntime Include="$(TargetName).pri" Condition="Exists('$(OutDir)$(TargetName).pri')" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(OutDir)winui-runtime-files.txt"
+                      Lines="@(_AsbWinUIRuntime->Distinct())"
+                      Overwrite="true" WriteOnlyWhenDifferent="true" />
+  </Target>
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
 </Project>

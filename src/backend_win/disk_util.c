@@ -3,6 +3,7 @@
 #include "../../tools/provision/win_provision.h"
 #include <virtdisk.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <wincrypt.h>
 #include <bcrypt.h>
@@ -231,6 +232,62 @@ static DWORD vhdx_query_virtual_size(HANDLE vhd_handle, ULONGLONG *size_bytes)
     if (result == ERROR_SUCCESS)
         *size_bytes = info.Size.VirtualSize;
     return result;
+}
+
+BOOL vhdx_get_chain_allocation(const wchar_t *path, ULONGLONG *used_bytes)
+{
+    VIRTUAL_STORAGE_TYPE storage = { VIRTUAL_STORAGE_TYPE_DEVICE_VHDX, VHDX_VENDOR_MS };
+    OPEN_VIRTUAL_DISK_PARAMETERS params = {0};
+    wchar_t current[MAX_PATH];
+    ULONGLONG total = 0;
+    if (!path || !*path || !used_bytes || wcslen(path) >= ARRAYSIZE(current)) return FALSE;
+    wcscpy_s(current, ARRAYSIZE(current), path);
+    params.Version = OPEN_VIRTUAL_DISK_VERSION_2;
+    params.Version2.GetInfoOnly = TRUE;
+    params.Version2.ReadOnly = TRUE;
+
+    for (unsigned depth = 0; depth < 128; ++depth) {
+        HANDLE disk;
+        if (OpenVirtualDisk(&storage, current, VIRTUAL_DISK_ACCESS_NONE,
+                OPEN_VIRTUAL_DISK_FLAG_NONE, &params, &disk) != ERROR_SUCCESS)
+            return FALSE;
+
+        GET_VIRTUAL_DISK_INFO kind = { .Version = GET_VIRTUAL_DISK_INFO_PROVIDER_SUBTYPE };
+        ULONG size = sizeof(kind);
+        DWORD result = GetVirtualDiskInformation(disk, &size, &kind, NULL);
+        /* ParentLocationBuffer is a trailing WCHAR array. */
+        union {
+            GET_VIRTUAL_DISK_INFO info;
+            BYTE bytes[sizeof(GET_VIRTUAL_DISK_INFO) + MAX_PATH * sizeof(wchar_t)];
+        } parent = {0};
+        if (result == ERROR_SUCCESS && kind.ProviderSubtype == 4) {
+            parent.info.Version = GET_VIRTUAL_DISK_INFO_PARENT_LOCATION;
+            size = sizeof(parent);
+            result = GetVirtualDiskInformation(disk, &size, &parent.info, NULL);
+        }
+        CloseHandle(disk);
+        if (result != ERROR_SUCCESS) return FALSE;
+
+        DWORD high = 0;
+        SetLastError(ERROR_SUCCESS);
+        DWORD low = GetCompressedFileSizeW(current, &high);
+        if (low == INVALID_FILE_SIZE && GetLastError() != ERROR_SUCCESS) return FALSE;
+        ULONGLONG allocation = ((ULONGLONG)high << 32) | low;
+        if (UINT64_MAX - total <= allocation) return FALSE;
+        total += allocation;
+
+        if (kind.ProviderSubtype == 2 || kind.ProviderSubtype == 3) {
+            *used_bytes = total;
+            return TRUE;
+        }
+        if (kind.ProviderSubtype != 4 || !parent.info.ParentLocation.ParentResolved)
+            return FALSE;
+        const wchar_t *next = parent.info.ParentLocation.ParentLocationBuffer;
+        size_t length = wcsnlen(next, ARRAYSIZE(current));
+        if (!length || length >= ARRAYSIZE(current) || !_wcsicmp(current, next)) return FALSE;
+        wcscpy_s(current, ARRAYSIZE(current), next);
+    }
+    return FALSE;
 }
 
 HRESULT vhdx_get_virtual_size(const wchar_t *path, ULONGLONG *size_bytes)
@@ -1074,7 +1131,13 @@ static BOOL generate_unattend_instance(const wchar_t *output_path,
     return rc == 0;
 }
 
-/* Helper: copy agent exe to staging and write setup.cmd */
+#define GUEST_FILE(name) L##name,
+static const wchar_t *const guest_files[] = {
+    L"" ASB_WIN_GUEST_SERVICE_EXE, ASB_WIN_GUEST_HELPERS(GUEST_FILE)
+};
+#undef GUEST_FILE
+
+/* Stage the Guest Add-on and write setup.cmd. */
 static void stage_agent_and_setup(const wchar_t *staging, const wchar_t *res_dir,
                                   BOOL ssh_enabled, BOOL nat_network)
 {
@@ -1098,105 +1161,23 @@ static void stage_agent_and_setup(const wchar_t *staging, const wchar_t *res_dir
             found_agent = TRUE;
     }
     if (found_agent) {
-        wchar_t input_src[MAX_PATH], input_dst[MAX_PATH];
         swprintf_s(file_path, MAX_PATH, L"%s\\appsandbox-agent.exe", staging);
         if (!CopyFileW(src_path, file_path, FALSE))
             ui_log(L"Warning: failed to copy appsandbox-agent.exe (error %lu)", GetLastError());
 
-        /* appsandbox-input.exe — same directory as agent */
-        wcscpy_s(input_src, MAX_PATH, src_path);
-        {
-            wchar_t *s = wcsrchr(input_src, L'\\');
-            if (s) *(s + 1) = L'\0';
-        }
-        wcscat_s(input_src, MAX_PATH, L"appsandbox-input.exe");
-        swprintf_s(input_dst, MAX_PATH, L"%s\\appsandbox-input.exe", staging);
-        if (GetFileAttributesW(input_src) != INVALID_FILE_ATTRIBUTES) {
-            if (!CopyFileW(input_src, input_dst, FALSE))
-                ui_log(L"Warning: failed to copy appsandbox-input.exe (error %lu)", GetLastError());
-            else
-                ui_log(L"Staged appsandbox-input.exe for ISO.");
-        } else {
-            ui_log(L"Warning: appsandbox-input.exe not found at %s", input_src);
-        }
-
-        /* appsandbox-displays.exe — same directory as agent */
-        {
-            wchar_t displays_src[MAX_PATH], displays_dst[MAX_PATH];
-            wcscpy_s(displays_src, MAX_PATH, input_src);
-            {
-                wchar_t *s = wcsrchr(displays_src, L'\\');
-                if (s) *(s + 1) = L'\0';
-            }
-            wcscat_s(displays_src, MAX_PATH, L"appsandbox-displays.exe");
-            swprintf_s(displays_dst, MAX_PATH, L"%s\\appsandbox-displays.exe", staging);
-            if (GetFileAttributesW(displays_src) != INVALID_FILE_ATTRIBUTES) {
-                if (!CopyFileW(displays_src, displays_dst, FALSE))
-                    ui_log(L"Warning: failed to copy appsandbox-displays.exe (error %lu)", GetLastError());
-                else
-                    ui_log(L"Staged appsandbox-displays.exe for ISO.");
+        /* Resolve helpers beside the selected service binary. */
+        wchar_t *slash = wcsrchr(src_path, L'\\');
+        if (slash) *slash = L'\0';
+        for (size_t i = 1; i < ARRAYSIZE(guest_files); i++) {
+            const wchar_t *name = guest_files[i];
+            wchar_t helper_path[MAX_PATH];
+            if (swprintf_s(helper_path, MAX_PATH, L"%s\\%s", src_path, name) < 0 ||
+                swprintf_s(file_path, MAX_PATH, L"%s\\%s", staging, name) < 0) {
+                ui_log(L"Warning: staging path too long for %s", name);
+            } else if (!CopyFileW(helper_path, file_path, FALSE)) {
+                ui_log(L"Warning: failed to copy %s (error %lu)", name, GetLastError());
             } else {
-                ui_log(L"Warning: appsandbox-displays.exe not found at %s", displays_src);
-            }
-        }
-
-        /* appsandbox-clipboard.exe — same directory as agent */
-        {
-            wchar_t clip_src[MAX_PATH], clip_dst[MAX_PATH];
-            wcscpy_s(clip_src, MAX_PATH, input_src);
-            {
-                wchar_t *s = wcsrchr(clip_src, L'\\');
-                if (s) *(s + 1) = L'\0';
-            }
-            wcscat_s(clip_src, MAX_PATH, L"appsandbox-clipboard.exe");
-            swprintf_s(clip_dst, MAX_PATH, L"%s\\appsandbox-clipboard.exe", staging);
-            if (GetFileAttributesW(clip_src) != INVALID_FILE_ATTRIBUTES) {
-                if (!CopyFileW(clip_src, clip_dst, FALSE))
-                    ui_log(L"Warning: failed to copy appsandbox-clipboard.exe (error %lu)", GetLastError());
-                else
-                    ui_log(L"Staged appsandbox-clipboard.exe for ISO.");
-            } else {
-                ui_log(L"Warning: appsandbox-clipboard.exe not found at %s", clip_src);
-            }
-        }
-
-        /* appsandbox-clipboard-reader.exe — same directory as agent */
-        {
-            wchar_t reader_src[MAX_PATH], reader_dst[MAX_PATH];
-            wcscpy_s(reader_src, MAX_PATH, input_src);
-            {
-                wchar_t *s = wcsrchr(reader_src, L'\\');
-                if (s) *(s + 1) = L'\0';
-            }
-            wcscat_s(reader_src, MAX_PATH, L"appsandbox-clipboard-reader.exe");
-            swprintf_s(reader_dst, MAX_PATH, L"%s\\appsandbox-clipboard-reader.exe", staging);
-            if (GetFileAttributesW(reader_src) != INVALID_FILE_ATTRIBUTES) {
-                if (!CopyFileW(reader_src, reader_dst, FALSE))
-                    ui_log(L"Warning: failed to copy appsandbox-clipboard-reader.exe (error %lu)", GetLastError());
-                else
-                    ui_log(L"Staged appsandbox-clipboard-reader.exe for ISO.");
-            } else {
-                ui_log(L"Warning: appsandbox-clipboard-reader.exe not found at %s", reader_src);
-            }
-        }
-
-        /* appsandbox-audio.exe — same directory as agent */
-        {
-            wchar_t audio_src[MAX_PATH], audio_dst[MAX_PATH];
-            wcscpy_s(audio_src, MAX_PATH, input_src);
-            {
-                wchar_t *s = wcsrchr(audio_src, L'\\');
-                if (s) *(s + 1) = L'\0';
-            }
-            wcscat_s(audio_src, MAX_PATH, L"appsandbox-audio.exe");
-            swprintf_s(audio_dst, MAX_PATH, L"%s\\appsandbox-audio.exe", staging);
-            if (GetFileAttributesW(audio_src) != INVALID_FILE_ATTRIBUTES) {
-                if (!CopyFileW(audio_src, audio_dst, FALSE))
-                    ui_log(L"Warning: failed to copy appsandbox-audio.exe (error %lu)", GetLastError());
-                else
-                    ui_log(L"Staged appsandbox-audio.exe for ISO.");
-            } else {
-                ui_log(L"Warning: appsandbox-audio.exe not found at %s", audio_src);
+                ui_log(L"Staged %s for ISO.", name);
             }
         }
     } else {
@@ -1597,24 +1578,23 @@ int generate_vhdx_manifest(const wchar_t *manifest_path,
         count++;
     }
 
-    /* 2. Agent + input helper executables */
+    /* 2. AppSandbox Guest Add-on */
     {
-        const wchar_t *bins[] = { L"appsandbox-agent.exe", L"appsandbox-input.exe", L"appsandbox-displays.exe", L"appsandbox-clipboard.exe", L"appsandbox-clipboard-reader.exe", L"appsandbox-audio.exe" };
-        int bi;
-        for (bi = 0; bi < (int)(sizeof(bins) / sizeof(bins[0])); bi++) {
+        for (size_t bi = 0; bi < ARRAYSIZE(guest_files); bi++) {
+            const wchar_t *name = guest_files[bi];
             BOOL found = FALSE;
             if (res_dir) {
-                swprintf_s(src, MAX_PATH, L"%s\\%s", res_dir, bins[bi]);
+                swprintf_s(src, MAX_PATH, L"%s\\%s", res_dir, name);
                 if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
                     found = TRUE;
             }
             if (!found) {
-                swprintf_s(src, MAX_PATH, L"%s\\%s", exe_dir, bins[bi]);
+                swprintf_s(src, MAX_PATH, L"%s\\%s", exe_dir, name);
                 if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
                     found = TRUE;
             }
             if (found) {
-                fwprintf(mf, L"%s\t\\Windows\\AppSandbox\\%s\n", src, bins[bi]);
+                fwprintf(mf, L"%s\t\\Windows\\AppSandbox\\%s\n", src, name);
                 count++;
             }
         }

@@ -6,6 +6,8 @@
 #include "hcn_network.h"
 #include "gpu_delivery.h"
 #include "ui.h"
+#include "disk_util.h"
+#include "guest_update_host.h"
 #include <stdio.h>
 
 #pragma comment(lib, "ws2_32.lib")
@@ -57,6 +59,7 @@ typedef struct AgentConn {
     char           rsp[256];
     unsigned int   cmd_seq;      /* Monotonic sequence ID for tagged commands */
     GpuShimDelivery shim_delivery;
+    BOOL desktop_info_capable;  /* Negotiated independently on every connection. */
     wchar_t        disk[MAX_PATH];
 } AgentConn;
 
@@ -271,6 +274,8 @@ static int process_async_message(AgentConn *conn, VmInstance *vm, SOCKET s, cons
 {
     if (strcmp(buf, "heartbeat") == 0) {
         vm->last_heartbeat = GetTickCount64();
+    } else if (strcmp(buf, ASB_DESKTOP_INFO_CAPABLE) == 0) {
+        conn->desktop_info_capable = TRUE;
     } else if (strcmp(buf, "os_shutdown") == 0) {
         ui_log(L"Guest OS shutting down for \"%s\".", vm->name);
         vm->agent_online = FALSE;
@@ -353,6 +358,8 @@ static int process_async_message(AgentConn *conn, VmInstance *vm, SOCKET s, cons
         vm->ssh_state = 1;
         ui_log(L"SSH installing for \"%s\"...", vm->name);
         notify_agent_status(vm);
+    } else {
+        guest_update_on_agent_message(vm, buf);
     }
     return 0;
 }
@@ -387,6 +394,89 @@ static int send_tagged_cmd(SOCKET s, AgentConn *conn, VmInstance *vm,
         /* Untagged = async message, process inline */
         process_async_message(conn, vm, s, rsp);
     }
+}
+
+static void desktop_info_utf8(char *out, size_t cap, const wchar_t *text)
+{
+    /* Windows names and registry values are bounded at 256 UTF-16 units. */
+    char utf8[1024];
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, -1, utf8, sizeof(utf8), NULL, NULL))
+        utf8[0] = '\0';
+    asb_desktop_info_text(out, cap, utf8);
+}
+
+static void desktop_info_windows_host(AsbDesktopInfo *info)
+{
+    static const wchar_t key[] = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+    const DWORD string_flags = RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY;
+    typedef LONG (WINAPI *GetVersionFn)(OSVERSIONINFOEXW *);
+    OSVERSIONINFOEXW version = { .dwOSVersionInfoSize = sizeof(version) };
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    GetVersionFn get_version = ntdll ? (GetVersionFn)(void *)GetProcAddress(ntdll, "RtlGetVersion") : NULL;
+    asb_desktop_info_text(info->host_os, sizeof(info->host_os), "Windows");
+    if (get_version && get_version(&version) == 0) {
+        const char *name = version.wProductType != VER_NT_WORKSTATION ? "Windows Server" :
+            version.dwBuildNumber >= 22000 ? "Windows 11" : "Windows 10";
+        asb_desktop_info_text(info->host_os, sizeof(info->host_os), name);
+        wchar_t release[64];
+        DWORD bytes = sizeof(release);
+        DWORD ubr = 0, ubr_bytes = sizeof(ubr);
+        RegGetValueW(HKEY_LOCAL_MACHINE, key, L"UBR", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
+                     NULL, &ubr, &ubr_bytes);
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, key, L"DisplayVersion", string_flags,
+                         NULL, release, &bytes) == ERROR_SUCCESS) {
+            char label[64];
+            desktop_info_utf8(label, sizeof(label), release);
+            snprintf(info->host_version, sizeof(info->host_version), "%s (build %lu.%lu)",
+                     label, version.dwBuildNumber, ubr);
+        } else {
+            snprintf(info->host_version, sizeof(info->host_version), "%lu.%lu.%lu.%lu",
+                     version.dwMajorVersion, version.dwMinorVersion, version.dwBuildNumber, ubr);
+        }
+    }
+    wchar_t edition[128];
+    DWORD bytes = sizeof(edition);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, key, L"EditionID", string_flags, NULL,
+                     edition, &bytes) == ERROR_SUCCESS) {
+        const wchar_t *label = !wcscmp(edition, L"Core") ? L"Home" :
+            !wcscmp(edition, L"Professional") ? L"Pro" : edition;
+        desktop_info_utf8(info->host_edition, sizeof(info->host_edition), label);
+    }
+
+    USHORT process_machine, native_machine;
+    if (IsWow64Process2(GetCurrentProcess(), &process_machine, &native_machine)) {
+        const char *arch = native_machine == IMAGE_FILE_MACHINE_AMD64 ? "x64" :
+            native_machine == IMAGE_FILE_MACHINE_ARM64 ? "ARM64" :
+            native_machine == IMAGE_FILE_MACHINE_I386 ? "x86" : "";
+        asb_desktop_info_text(info->host_arch, sizeof(info->host_arch), arch);
+    }
+}
+
+static void collect_desktop_info(VmInstance *vm, AsbDesktopInfo *info)
+{
+    desktop_info_utf8(info->vm_name, sizeof(info->vm_name), vm->name);
+    desktop_info_windows_host(info);
+    info->gpu_pv = vm->desktop_gpu_pv;
+    if (info->gpu_pv == ASB_DESKTOP_GPU_ON) {
+        const GpuList *gpus = asb_gpu_list();
+        for (int i = 0; i < gpus->count; ++i) {
+            const GpuInfo *gpu = &gpus->gpus[i];
+            if (vm->gpu_id[0] ? !_wcsicmp(vm->gpu_id, gpu->interface_path) :
+                gpus->count == 1 && gpu_is_available(gpu->interface_path)) {
+                desktop_info_utf8(info->gpu_model, sizeof(info->gpu_model), gpu->name);
+                break;
+            }
+        }
+    }
+    info->ram_mb = vm->ram_mb;
+    ULONGLONG bytes;
+    info->disk_used_bytes = vhdx_get_chain_allocation(vm->vhdx_path, &bytes)
+        ? bytes : ASB_DESKTOP_INFO_UNAVAILABLE;
+    info->disk_capacity_bytes = SUCCEEDED(vhdx_get_virtual_size(vm->vhdx_path, &bytes))
+        ? bytes : (uint64_t)vm->hdd_gb * 1073741824;
+    uint64_t now = GetTickCount64();
+    info->uptime_ms = vm->desktop_run_start_ms && vm->desktop_run_start_ms <= now
+        ? now - vm->desktop_run_start_ms : ASB_DESKTOP_INFO_UNAVAILABLE;
 }
 
 /* ---- Persistent connection thread ---- */
@@ -426,10 +516,12 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
         }
 
         conn->shim_delivery.requested = 0;
+        conn->desktop_info_capable = FALSE;
         vm->agent_online = TRUE;
         InterlockedExchange(&vm->display_monitor_state, 0);
         InterlockedExchange(&vm->sas_supported, 0);
         vm->idd_ready = FALSE;   /* re-evaluated by the agent's idd_status, sent right after hello */
+        vm->guest_package[0] = '\0';   /* the agent reports it after hello; older agents never do */
         vm->shutdown_requested = FALSE;
         vm->last_heartbeat = GetTickCount64();
         ui_log(L"Agent online for \"%s\".", vm->name);
@@ -476,10 +568,35 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
         notify_agent_status(vm);
 
         /* Connected - read loop */
+        int sent_desktop_info = -1;
+        BOOL sync_desktop_info = !vm->is_template && _wcsicmp(vm->os_type, L"Windows") == 0;
+        uint64_t next_desktop_info_ms = 0;
         while (!conn->stop) {
             fd_set rfds;
             struct timeval tv;
             int ret;
+
+            /* This setting has its own desired state so it cannot displace
+               a pending guest command. Reset on every connection. */
+            if (sync_desktop_info) {
+                int enabled = !InterlockedCompareExchange(&vm->desktop_info_disabled, 0, 0);
+                if (enabled != sent_desktop_info) {
+                    if (send_line(s, enabled ? ASB_DESKTOP_INFO_ENABLED : ASB_DESKTOP_INFO_DISABLED, TRUE) <= 0)
+                        break;
+                    sent_desktop_info = enabled;
+                    next_desktop_info_ms = 0;
+                }
+                if (enabled && conn->desktop_info_capable && GetTickCount64() >= next_desktop_info_ms) {
+                    AsbDesktopInfo info = {0};
+                    char line[ASB_DESKTOP_INFO_LINE_CAP];
+                    collect_desktop_info(vm, &info);
+                    next_desktop_info_ms = GetTickCount64() + asb_desktop_info_refresh_delay(info.uptime_ms);
+                    if (!conn->stop && !InterlockedCompareExchange(&vm->desktop_info_disabled, 0, 0) &&
+                        asb_desktop_info_encode(&info, line, sizeof(line)) &&
+                        send_line(s, line, TRUE) <= 0)
+                        break;
+                }
+            }
 
             /* Check for pending command first */
             if (conn->cmd_pending) {

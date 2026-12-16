@@ -10,8 +10,8 @@ $vcvars = Join-Path $VisualStudioPath 'VC\Auxiliary\Build\vcvars64.bat'
 $output = Join-Path $repo 'bin\tests\fullscreen-resolution'
 New-Item -ItemType Directory -Force -Path $output | Out-Null
 $viewer = Get-Content (Join-Path $repo 'src/backend_win/vm_display_idd.c') -Raw
-$functions = foreach ($name in @('idd_display_settings_load', 'idd_resize_available', 'idd_update_windowed_resolution', 'idd_update_fullscreen_resolution', 'idd_update_display_size', 'idd_select_fullscreen_resolution', 'idd_fit_fullscreen', 'idd_set_fullscreen', 'compute_letterbox', 'window_to_vm_coords')) {
-    $match = [regex]::Match($viewer, "(?ms)^static (?:void|BOOL) $name\([^;{]*?\)\s*\{.*?^}")
+$functions = foreach ($name in @('idd_display_settings_load', 'idd_resize_available', 'idd_chrome_px', 'idd_content_rect', 'idd_window_size_for_content', 'idd_update_windowed_resolution', 'idd_update_fullscreen_resolution', 'idd_update_display_size', 'idd_select_fullscreen_resolution', 'idd_fit_fullscreen', 'idd_set_fullscreen', 'compute_letterbox', 'window_to_vm_coords')) {
+    $match = [regex]::Match($viewer, "(?ms)^static (?:void|BOOL|UINT) $name\([^;{]*?\)\s*\{.*?^}")
     if (!$match.Success) { throw "Viewer function $name not found; update harness extraction." }
     $match.Value
 }
@@ -40,7 +40,7 @@ call "$vcvars" >nul
 if errorlevel 1 exit /b %errorlevel%
 cl /nologo /W4 /WX /TC /DUNICODE /D_UNICODE /I"$output" /Fe:fullscreen-resolution-test.exe "$repo\tools\tests\fullscreen_resolution_test.c" "$repo\src\backend_win\display_modes.c" /link user32.lib
 if errorlevel 1 exit /b %errorlevel%
-fullscreen-resolution-test.exe
+.\fullscreen-resolution-test.exe
 exit /b %errorlevel%
 "@
 $script = Join-Path $output 'run.cmd'

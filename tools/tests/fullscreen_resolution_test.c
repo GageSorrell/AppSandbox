@@ -9,7 +9,7 @@
 
 typedef void *AsbVm;
 typedef struct VmDisplayIdd {
-    HWND hwnd;
+    HWND hwnd, render_hwnd;
     UINT vm_id, saved_windowed_width, saved_windowed_height, size_mode;
     UINT saved_fullscreen_width, saved_fullscreen_height;
     UINT fullscreen_target_width, fullscreen_target_height;
@@ -32,6 +32,7 @@ typedef struct VmDisplayIdd {
     WINDOWPLACEMENT windowed_placement;
     LONG_PTR windowed_style;
     void *agent_overlay;
+    void *chrome;
 } VmDisplayIdd;
 
 static AsbDisplaySettings preferences;
@@ -138,7 +139,14 @@ static void agent_overlay_cancel_input(void *overlay) { (void)overlay; }
 static void agent_overlay_set_fullscreen(void *overlay,BOOL full) { (void)overlay; (void)full; }
 static void idd_update_relative_mouse(VmDisplayIdd *d) { (void)d; }
 static void asb_events_changed(void) {}
+static UINT viewer_chrome_height_px(const void *chrome) { (void)chrome; return 0; }
+static void idd_layout_children(VmDisplayIdd *d) { (void)d; }
 
+static HWND test_GetForegroundWindow(void) { return (HWND)1; }
+static HWND test_SetFocus(HWND window) { return window; }
+
+#define GetForegroundWindow test_GetForegroundWindow
+#define SetFocus test_SetFocus
 #define GetMonitorInfoW test_GetMonitorInfoW
 #define MonitorFromWindow test_MonitorFromWindow
 #define GetClientRect test_GetClientRect

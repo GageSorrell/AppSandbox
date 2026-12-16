@@ -56,6 +56,8 @@ uint32_t asb_rw_ctl_foreground(uint64_t *chain, uint32_t max);
 BOOL asb_rw_ctl_activate(HWND hwnd);
 /* The shell's desktop window (activated when shared windows must give up the foreground). */
 uint64_t asb_rw_ctl_desktop(void);
+/* DWM corner preference (DWM_WINDOW_CORNER_PREFERENCE): set = 0 reads it, set = 1 applies it. */
+BOOL asb_rw_ctl_corner(HWND hwnd, int set, uint32_t *preference);
 
 /* Fills the eh6.6/eh6.7 members of `ops` with the functions above (ctx unused). */
 void asb_rw_ctl_ops(AsbRwHelperOps *ops);

@@ -66,6 +66,11 @@
  *
  * Drag and drop (eh6.9, ASB_RW_CAP_FILES_*): DRAG_PROBE / DRAG_ACK go to ops.drag (the file
  * bridge's control mailbox); the bridge's DRAG_STATE leaves through asb_rw_helper_drag_state.
+ *
+ * Corner style (ASB_RW_CAP_CORNERS, ops.corner): after CORNER_STYLE ROUND / SQUARE every tick
+ * gives each tracked root and owned window that DWM corner preference (remembering the window's
+ * own one first); a window that stops being shared, CORNER_STYLE LEAVE and closing the session
+ * put the remembered preference back. Popups are not touched.
  */
 #ifndef REMOTE_WINDOWS_HELPER_H
 #define REMOTE_WINDOWS_HELPER_H
@@ -77,7 +82,7 @@
 extern "C" {
 #endif
 
-#define ASB_RW_HELPER_VERSION ((1u << 16) | (4u << 8) | 0u)   /* 1.4.0 (eh6.9 drag and drop) */
+#define ASB_RW_HELPER_VERSION ((1u << 16) | (5u << 8) | 0u)   /* 1.5.0 (corner style) */
 #define ASB_RW_HELPER_MAX_REQUESTS 16u
 #define ASB_RW_HELPER_REQUEST_MS   5000u   /* a guest selector request without an answer fails */
 #define ASB_RW_HELPER_MAX_EVENTS 64u
@@ -113,6 +118,9 @@ typedef struct AsbRwHelperOps {
     uint64_t (*desktop)(void *ctx);
     /* eh6.9 (optional): DRAG_PROBE / DRAG_ACK for the file bridge (remote_windows_files.h). */
     void (*drag)(void *ctx, uint16_t type, const AsbRwDrag *msg);
+    /* Optional (ASB_RW_CAP_CORNERS, with the window ops): the window's DWM corner preference
+       (DWM_WINDOW_CORNER_PREFERENCE): set = 0 reads it into *preference, set = 1 applies it. */
+    BOOL (*corner)(void *ctx, HWND hwnd, int set, uint32_t *preference);
 } AsbRwHelperOps;
 
 typedef struct AsbRwHelperRoot {
@@ -131,6 +139,8 @@ typedef struct AsbRwHelperWindow {
     uint32_t limits_dpi;
     uint64_t limits_tick, icon_tick, icon_key;
     int icon_sent;
+    /* Corner style: preference applied by the helper (0 = none) and the window's own one. */
+    uint32_t corner_applied, corner_original;
 } AsbRwHelperWindow;
 
 /* A guest selector request (eh6.8). */
@@ -170,6 +180,7 @@ typedef struct AsbRwHelper {
     AsbRwHelperRequest requests[ASB_RW_HELPER_MAX_REQUESTS];
     uint32_t next_request;
     AsbRwHelperIcon *icons;           /* ASB_RW_MAX_INVENTORY */
+    uint32_t corner_style;            /* ASB_RW_CORNERS_* requested by the host */
 } AsbRwHelper;
 
 /* Capabilities the ops support (adds ASB_RW_CAP_GEOMETRY when every window op is set, and

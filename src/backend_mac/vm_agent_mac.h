@@ -47,6 +47,8 @@ typedef void (^VmAgentIddStatus)(BOOL ready);
  * tagged ssh_enable command and report state transitions via
  * onSshStateChange. */
 @property (nonatomic, assign)             BOOL sshEnabled;
+/* Desired Windows desktop information setting. Replayed on ivshmem reconnect. */
+@property (atomic, assign)                BOOL showDesktopInfo;
 
 /* Fires on main queue when the guest-reported ssh state changes
  * (synchronous reply to ssh_enable + any async ssh_ready/ssh_failed). */
@@ -71,7 +73,11 @@ typedef void (^VmAgentIddStatus)(BOOL ready);
 /* ivshmem path (Windows guest): reach the agent over the shared-memory transport (ch1). The two
  * inits are mutually exclusive; the connection loop and protocol above the fd are identical. */
 - (instancetype)initWithName:(NSString *)vmName
-             ivshmemTransport:(AsbIvshmemTransport *)transport;
+             ivshmemTransport:(AsbIvshmemTransport *)transport
+                      diskURL:(NSURL *)diskURL
+                        ramMb:(uint64_t)ramMb
+                       diskGb:(uint64_t)diskGb
+                   runStartMs:(uint64_t)runStartMs;
 
 /* Start the persistent connection thread. Safe to call once. */
 - (void)start;

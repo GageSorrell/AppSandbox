@@ -1,4 +1,5 @@
 #include <winsock2.h>
+#include "../../src/backend_win/viewer_chrome.h"
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +26,7 @@ typedef struct VmDisplayIdd {
     CRITICAL_SECTION frame_cs;
     DisplayGpuPacket size_request;
     AsbDisplayResizeState windows_resize_state;
+    void *chrome;
 } VmDisplayIdd;
 static AsbDisplaySettings preferences;
 static HRESULT settings_result;
@@ -37,7 +39,17 @@ static HRESULT asb_vm_get_display_settings(AsbVm vm, AsbDisplaySettings *out)
 { (void)vm; *out = preferences; return settings_result; }
 static void idd_log(VmDisplayIdd *d, const wchar_t *format, ...)
 { (void)d; (void)format; ++logs; }
-static BOOL test_GetClientRect(HWND hwnd, RECT *out) { (void)hwnd; *out=test_client_rect; return TRUE; }
+/* test_client_rect is the guest content; the viewer's client area adds the WinUI toolbar above
+   it, while the render child (RENDER) is exactly the content. */
+#define VIEWER ((HWND)1)
+#define RENDER ((HWND)2)
+UINT viewer_chrome_height_px(const ViewerChrome *chrome) { return chrome ? (UINT)MulDiv(VIEWER_CHROME_HEIGHT_DIP,(int)dpi,96) : 0; }
+static BOOL test_GetClientRect(HWND hwnd, RECT *out)
+{
+    *out=test_client_rect;
+    if (hwnd==VIEWER) out->bottom+=MulDiv(VIEWER_CHROME_HEIGHT_DIP,(int)dpi,96);
+    return TRUE;
+}
 static BOOL test_IsIconic(HWND hwnd) { (void)hwnd; return iconic; }
 static BOOL test_IsZoomed(HWND hwnd) { (void)hwnd; return zoomed; }
 static UINT test_GetDpiForWindow(HWND hwnd) { (void)hwnd; return dpi; }
@@ -51,8 +63,9 @@ static BOOL test_SetWindowPos(HWND hwnd, HWND after, int x, int y, int width, in
     (void)hwnd; (void)after; (void)x; (void)y;
     CHECK(flags==(SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE));
     CHECK(AdjustWindowRectExForDpi(&frame,WS_OVERLAPPEDWINDOW,FALSE,0,dpi));
+    /* Native caption and nonclient frame plus the client toolbar. */
     test_client_rect.right=width-(frame.right-frame.left);
-    test_client_rect.bottom=height-(frame.bottom-frame.top);
+    test_client_rect.bottom=height-(frame.bottom-frame.top)-MulDiv(VIEWER_CHROME_HEIGHT_DIP,(int)dpi,96);
     ++sizes;
     return TRUE;
 }
@@ -70,7 +83,8 @@ static void reset(VmDisplayIdd *d)
     ZeroMemory(d,sizeof(*d));
     InitializeCriticalSection(&d->frame_cs);
     idd_display_settings_load(d);
-    d->hwnd=(HWND)1;
+    d->hwnd=VIEWER;
+    d->chrome=(void *)1;
     d->frame_socket=INVALID_SOCKET;
     d->shared_front=d->shared_pending=-1;
     test_client_rect.left=test_client_rect.top=0;
@@ -177,11 +191,11 @@ int main(void)
     CHECK(logs==old_logs+1 && !d.size_request.type);
     /* Input follows actual 1000x700 frame in a 1365x911 viewer. */
     test_client_rect.right=1365; test_client_rect.bottom=911;
-    window_to_vm_coords(d.hwnd,682,455,1000,700,FALSE,&x,&y);
+    window_to_vm_coords(RENDER,682,455,1000,700,FALSE,&x,&y);
     CHECK(x>=499 && x<=501 && y>=349 && y<=351);
-    window_to_vm_coords(d.hwnd,0,0,1000,700,FALSE,&x,&y);
+    window_to_vm_coords(RENDER,0,0,1000,700,FALSE,&x,&y);
     CHECK(x==0 && y==0);
-    window_to_vm_coords(d.hwnd,1365,911,1000,700,FALSE,&x,&y);
+    window_to_vm_coords(RENDER,1365,911,1000,700,FALSE,&x,&y);
     CHECK(x==999 && y==699);
     /* Unsent Match target is superseded even if the connection disappears. */
     CHECK(d.size_mode==DISPLAY_SIZE_WINDOW);

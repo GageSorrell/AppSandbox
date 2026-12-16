@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
+#include <time.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
@@ -306,6 +307,7 @@
             done(launchErr ?: [self err:@"qemu launch failed"]);
             return;
         }
+        self->_runStartMs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000;
         __weak AsbNatPort *weakPort = port;
         port.onFailure = ^(NSError *error) {
             QemuVm *s = weakSelf;

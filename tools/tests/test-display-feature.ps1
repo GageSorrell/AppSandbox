@@ -30,7 +30,7 @@ function Invoke-Node([string[]]$NodeArguments) {
 Push-Location $repo
 try {
     Invoke-Check 'source-registration' 'node tools/tests/display_registration_test.cjs' { Invoke-Node @('tools/tests/display_registration_test.cjs') }
-    foreach ($test in @('display-settings','display-modes','display-resolution-command','display-resize','windowed-resolution','fullscreen-controls','fullscreen-entry','display-integration')) {
+    foreach ($test in @('display-settings','display-modes','display-resolution-command','display-resize','windowed-resolution','viewer-chrome','fullscreen-controls','fullscreen-entry','display-integration')) {
         $script="tools/tests/test-$test.ps1"
         Invoke-Check $test ".\$script -VisualStudioPath `"$VisualStudioPath`"" { & "$repo/$script" -VisualStudioPath $VisualStudioPath }
     }

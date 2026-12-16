@@ -1,9 +1,15 @@
 #import "vm_agent_mac.h"
 #import "asb_ivshmem_transport.h"
+#include "../../tools/transport/asb_desktop_info.h"
 
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <sys/time.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/utsname.h>
+#include <stdio.h>
+#include <time.h>
 #include <unistd.h>
 #include <errno.h>
 
@@ -18,6 +24,11 @@
     NSString                   *_cmdPending;
     NSString                   *_cmdResponse;
     BOOL                        _cmdReady;
+    NSURL                      *_desktopDiskURL;
+    uint64_t                    _desktopRamMb;
+    uint64_t                    _desktopDiskGb;
+    uint64_t                    _desktopRunStartMs;
+    BOOL                        _desktopInfoCapable;
 }
 @property (nonatomic, strong) VZVirtioSocketDevice *socketDevice;
 @property (nonatomic, strong) AsbIvshmemTransport *ivshmemTransport;   /* set => Windows/ivshmem path */
@@ -48,10 +59,18 @@
 }
 
 - (instancetype)initWithName:(NSString *)vmName
-             ivshmemTransport:(AsbIvshmemTransport *)transport {
+             ivshmemTransport:(AsbIvshmemTransport *)transport
+                      diskURL:(NSURL *)diskURL
+                        ramMb:(uint64_t)ramMb
+                       diskGb:(uint64_t)diskGb
+                   runStartMs:(uint64_t)runStartMs {
     if ((self = [super init])) {
         _vmName = [vmName copy];
         _ivshmemTransport = transport;
+        _desktopDiskURL = diskURL;
+        _desktopRamMb = ramMb;
+        _desktopDiskGb = diskGb;
+        _desktopRunStartMs = runStartMs;
         _sock = -1;
         _cmdSeq = 0;
         _queue = dispatch_queue_create("com.appsandbox.agent", DISPATCH_QUEUE_SERIAL);
@@ -101,6 +120,38 @@
 
 #pragma mark - Main connect/read loop
 
+- (void)collectDesktopInfo:(AsbDesktopInfo *)info {
+    asb_desktop_info_text(info->vm_name, sizeof(info->vm_name), self.vmName.UTF8String);
+    asb_desktop_info_text(info->host_os, sizeof(info->host_os), "macOS");
+    NSOperatingSystemVersion version = NSProcessInfo.processInfo.operatingSystemVersion;
+    snprintf(info->host_version, sizeof(info->host_version), "%ld.%ld.%ld",
+             (long)version.majorVersion, (long)version.minorVersion, (long)version.patchVersion);
+
+    int arm64 = 0;
+    size_t size = sizeof(arm64);
+    struct utsname host;
+    if (sysctlbyname("hw.optional.arm64", &arm64, &size, NULL, 0) == 0 && arm64)
+        asb_desktop_info_text(info->host_arch, sizeof(info->host_arch), "ARM64");
+    else if (uname(&host) == 0)
+        asb_desktop_info_text(info->host_arch, sizeof(info->host_arch), host.machine);
+
+    info->gpu_pv = ASB_DESKTOP_GPU_OFF; /* This QEMU configuration has no GPU assignment. */
+    info->ram_mb = _desktopRamMb;
+    info->disk_used_bytes = ASB_DESKTOP_INFO_UNAVAILABLE;
+    info->disk_capacity_bytes = _desktopDiskGb * 1073741824;
+    struct stat disk;
+    /* A cloned raw image has no backing file. Use the filesystem's allocation
+       for that image, including any shared extents it attributes to the clone. */
+    if (stat(_desktopDiskURL.fileSystemRepresentation, &disk) == 0 && S_ISREG(disk.st_mode)) {
+        if (disk.st_blocks >= 0 && (uint64_t)disk.st_blocks <= UINT64_MAX / 512)
+            info->disk_used_bytes = (uint64_t)disk.st_blocks * 512;
+        if (disk.st_size > 0) info->disk_capacity_bytes = (uint64_t)disk.st_size;
+    }
+    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000;
+    info->uptime_ms = _desktopRunStartMs && now >= _desktopRunStartMs
+        ? now - _desktopRunStartMs : ASB_DESKTOP_INFO_UNAVAILABLE;
+}
+
 - (void)runLoop {
     while (!self.stopRequested) {
         int fd = [self connectOnce];
@@ -127,6 +178,7 @@
         [self logFmt:@"Agent online for \"%@\".", self.vmName];
         self.lastHeartbeatMs = [self nowMs];
         self.keyDeploySent = NO;   /* re-attempt deploy on each (re)connection until it lands */
+        _desktopInfoCapable = NO;
         [self setOnlineOnMain:YES];
 
         /* Request SSH bring-up if configured. Matches Windows vm_agent.c. */
@@ -147,7 +199,32 @@
             }
         }
 
+        int sentDesktopInfo = -1;
+        uint64_t nextDesktopInfo = 0;
         while (!self.stopRequested) {
+            if (self.ivshmemTransport) {
+                int enabled = self.showDesktopInfo != NO;
+                if (enabled != sentDesktopInfo) {
+                    NSString *state = enabled ? @ASB_DESKTOP_INFO_ENABLED : @ASB_DESKTOP_INFO_DISABLED;
+                    if ([self sendLine:fd string:state] <= 0) break;
+                    sentDesktopInfo = enabled;
+                    nextDesktopInfo = 0;
+                }
+                if (enabled && _desktopInfoCapable &&
+                    clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000 >= nextDesktopInfo) {
+                    AsbDesktopInfo info = {0};
+                    char line[ASB_DESKTOP_INFO_LINE_CAP];
+                    [self collectDesktopInfo:&info];
+                    nextDesktopInfo = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000 +
+                        asb_desktop_info_refresh_delay(info.uptime_ms);
+                    if (!self.stopRequested && self.showDesktopInfo &&
+                        asb_desktop_info_encode(&info, line, sizeof(line))) {
+                        NSString *message = [NSString stringWithUTF8String:line];
+                        if (message && [self sendLine:fd string:message] <= 0) break;
+                    }
+                }
+            }
+
             /* Dispatch pending command if any. */
             NSString *cmd = nil;
             [_cmdCond lock];
@@ -304,6 +381,10 @@
 }
 
 - (void)processAsyncMessage:(const char *)line {
+    if (!strcmp(line, ASB_DESKTOP_INFO_CAPABLE)) {
+        _desktopInfoCapable = YES;
+        return;
+    }
     if (!strncmp(line, "sas:", 4)) {
         self.sasSupported = !strcmp(line + 4, "supported");
         return;
@@ -401,6 +482,7 @@
     size_t len = strlen(c);
     ssize_t n = send(fd, c, len, 0);
     if (n <= 0) return (int)n;
+    if ((size_t)n != len) return -1;
     return (int)send(fd, "\n", 1, 0);
 }
 

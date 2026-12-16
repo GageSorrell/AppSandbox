@@ -67,7 +67,7 @@ static HRESULT test_dialog(const TASKDIALOGCONFIG *config,int *button,int *radio
  CHECK(!wcscmp(config->pButtons[0].pszButtonText,L"Enter fullscreen"));
  CHECK(wcsstr(config->pszContent,L"top-center") && wcsstr(config->pszContent,L"half a second"));
  CHECK(wcsstr(config->pszContent,L"Viewer options") && wcsstr(config->pszContent,L"Exit fullscreen"));
- CHECK(wcsstr(config->pszContent,L"Pin fullscreen controls"));
+ CHECK(wcsstr(config->pszContent,L"Pin Fullscreen Controls"));
  CHECK(!!config->pszFooter==!!display.fullscreen_pinned);
  CHECK(display.fullscreen_entry_active && !live_keys && !live_buttons && !GetCapture());
  CHECK(key_flushes && mouse_flushes && overlay_cancels && hook_removes);

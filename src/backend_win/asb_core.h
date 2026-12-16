@@ -187,6 +187,28 @@ ASB_API int     asb_vm_display_monitor_state(AsbVm vm);
 ASB_API HRESULT asb_vm_set_display_monitor_enabled(AsbVm vm, BOOL enabled);
 ASB_API BOOL    asb_vm_sas_supported(AsbVm vm);
 ASB_API HRESULT asb_vm_send_sas(AsbVm vm);
+
+/* Guest Add-on update for Windows guests (src/backend_win/guest_update_host.c).
+   Asks the running guest's agent to install the Guest Add-on files from this host's
+   resources\ and drivers\ folders. On S_OK, `package` receives the package id and
+   *up_to_date tells whether the guest already had it; otherwise follow progress with
+   asb_vm_guest_update_status. Errors (HRESULT_FROM_WIN32):
+     ERROR_NOT_SUPPORTED     not a Windows VM
+     ERROR_NOT_READY         not running, shutting down, or the agent is offline
+     ERROR_INVALID_STATE     this run has no update shares; restart the VM
+     ERROR_BUSY              an update is already in progress
+     ERROR_REVISION_MISMATCH the guest's agent is too old to update itself
+     ERROR_FILE_NOT_FOUND    this host's Guest Add-on files are missing */
+typedef struct {
+    int  state;          /* HCS_GUEST_UPDATE_* */
+    BOOL available;      /* running with the update shares */
+    char installed[40];  /* package the agent reports: id, "none", or "" if unknown */
+    char target[40];     /* package of the last request */
+    char message[200];
+} AsbGuestUpdateStatus;
+ASB_API HRESULT asb_vm_guest_update(AsbVm vm, char package[40], BOOL *up_to_date);
+/* FALSE for VMs the update doesn't apply to. */
+ASB_API BOOL    asb_vm_guest_update_status(AsbVm vm, AsbGuestUpdateStatus *out);
 ASB_API void    asb_vm_set_display_suppressed(AsbVm vm, BOOL suppressed);
 ASB_API BOOL    asb_vm_is_building(AsbVm vm);
 ASB_API DWORD   asb_vm_ram_mb(AsbVm vm);
@@ -205,6 +227,15 @@ ASB_API HRESULT asb_vm_set_cpu(AsbVm vm, DWORD cores);
 ASB_API HRESULT asb_vm_set_gpu(AsbVm vm, int gpu_mode);
 ASB_API HRESULT asb_vm_set_gpu_selection(AsbVm vm, int gpu_mode, const wchar_t *gpu_id);
 ASB_API HRESULT asb_vm_set_network(AsbVm vm, int mode);
+/* Remote Windows taskbar badge on the VM's guest windows (default on, accent colors). */
+ASB_API HRESULT asb_vm_set_taskbar_badge(AsbVm vm, BOOL enabled, BOOL grayscale);
+/* FALSE (both outputs FALSE) when the setting does not apply: templates and guests whose windows
+   the host cannot show. */
+ASB_API BOOL asb_vm_get_taskbar_badge(AsbVm vm, BOOL *enabled, BOOL *grayscale);
+ASB_API BOOL asb_vm_get_show_desktop_info(AsbVm vm, BOOL *enabled);
+ASB_API HRESULT asb_vm_set_show_desktop_info(AsbVm vm, BOOL enabled);
+/* Remote Windows: give framed guest-window proxies DWM rounded corners (default off). */
+ASB_API HRESULT asb_vm_set_remote_windows_round_corners(AsbVm vm, BOOL enabled);
 
 /* ---- Windows host monitor capabilities (read-only, fresh snapshots) ---- */
 #include "display_modes.h"

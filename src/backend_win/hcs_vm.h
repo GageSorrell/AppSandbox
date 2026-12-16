@@ -3,6 +3,7 @@
 
 #include <windows.h>
 #include "gpu_enum.h"
+#include "../../tools/transport/asb_desktop_info.h"
 #include "hcs_services.h"
 
 /* DLL export/import */
@@ -71,6 +72,9 @@ typedef struct {
     GUID        network_id;
     GUID        endpoint_id;
     GUID        runtime_id;           /* VM RuntimeId for AF_HYPERV connections */
+    GUID        desktop_run_id;       /* Identifies the recorded HCS run across host reattach. */
+    ULONGLONG   desktop_run_start_ms; /* GetTickCount64 at start; zero if unavailable. */
+    AsbDesktopGpu desktop_gpu_pv;
     wchar_t     resources_iso_path[MAX_PATH];
     BOOL        running;
     BOOL        starting;
@@ -111,7 +115,41 @@ typedef struct {
     BOOL        ssh_deploy_key;          /* TRUE = deploy the AppSandbox public key to the guest */
     volatile BOOL ssh_key_deployed;      /* TRUE once the guest agent has written authorized_keys */
     wchar_t     ssh_pubkey[512];         /* AppSandbox public-key line to deploy (ed25519) */
+    /* Remote Windows taskbar badge on guest windows shown on the host (stored inverted so a
+       zeroed record means the default: badge on, accent colors). */
+    BOOL        taskbar_badge_off;
+    volatile LONG desktop_info_disabled; /* Committed value. Missing config entry defaults to enabled. */
+    BOOL        taskbar_badge_gray;      /* TRUE = badge in grays only */
+    /* Remote Windows: ask DWM to round the corners of framed guest-window proxies
+       (DWMWCP_ROUND), overriding host tools that square every window. Default off. */
+    BOOL        rw_round_corners;
+    /* Guest Add-on update (tools/agent/guest_update.h). Reset when the VM starts. */
+    BOOL          guest_update_shared;        /* this run has the update Plan9 shares */
+    volatile LONG guest_update_state;         /* HCS_GUEST_UPDATE_* */
+    ULONGLONG     guest_update_started;       /* GetTickCount64() of the request */
+    char          guest_package[40];          /* reported by the agent: package id, "none", or "" (old agent) */
+    char          guest_update_target[40];    /* package id being installed */
+    char          guest_update_message[200];  /* failure reason, or a note on success */
 } VmInstance;
+
+/* Guest Add-on update states. */
+#define HCS_GUEST_UPDATE_NONE       0
+#define HCS_GUEST_UPDATE_PENDING    1
+#define HCS_GUEST_UPDATE_COPYING    2
+#define HCS_GUEST_UPDATE_INSTALLING 3
+#define HCS_GUEST_UPDATE_SUCCEEDED  4
+#define HCS_GUEST_UPDATE_FAILED     5
+
+/* Plan9 share names; must match tools/agent/guest_update.h. */
+#define HCS_GUEST_UPDATE_SHARE_RESOURCES L"AppSandbox.GuestUpdate.Resources"
+#define HCS_GUEST_UPDATE_SHARE_DRIVERS   L"AppSandbox.GuestUpdate.Drivers"
+
+/* TRUE for VMs that get the Guest Add-on update shares (non-template Windows guests). */
+BOOL hcs_guest_update_applies(const VmConfig *config);
+
+/* The host folders shared for Guest Add-on updates: resources\ and drivers\ beside
+   AppSandbox.exe. Returns FALSE unless both exist. */
+BOOL hcs_guest_update_dirs(wchar_t resources[MAX_PATH], wchar_t drivers[MAX_PATH]);
 
 /* Initialize HCS - loads computecore.dll dynamically.
    Returns TRUE if HCS is available. */

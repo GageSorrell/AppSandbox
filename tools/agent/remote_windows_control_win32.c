@@ -301,8 +301,22 @@ static uint32_t op_foreground(void *ctx, uint64_t *chain, uint32_t max) { (void)
 static BOOL op_activate(void *ctx, HWND hwnd) { (void)ctx; return asb_rw_ctl_activate(hwnd); }
 static uint64_t op_desktop(void *ctx) { (void)ctx; return asb_rw_ctl_desktop(); }
 
+/* DWMWA_WINDOW_CORNER_PREFERENCE (33) of another process's window: DWM accepts it from any process
+   in the session that can reach the window (UIPI still protects elevated windows). */
+BOOL asb_rw_ctl_corner(HWND hwnd, int set, uint32_t *preference)
+{
+    DWORD value = *preference;
+    if (!IsWindow(hwnd)) return FALSE;
+    if (set) return SUCCEEDED(DwmSetWindowAttribute(hwnd, 33, &value, sizeof(value)));
+    if (FAILED(DwmGetWindowAttribute(hwnd, 33, &value, sizeof(value))) || value > 3) return FALSE;
+    *preference = value;
+    return TRUE;
+}
+static BOOL op_corner(void *ctx, HWND hwnd, int set, uint32_t *preference) { (void)ctx; return asb_rw_ctl_corner(hwnd, set, preference); }
+
 void asb_rw_ctl_ops(AsbRwHelperOps *ops)
 {
+    ops->corner = op_corner;
     ops->frames = op_frames;
     ops->set_rect = op_set_rect;
     ops->responsive = op_responsive;

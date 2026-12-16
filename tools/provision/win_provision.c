@@ -359,17 +359,16 @@ int asb_provision_setup_cmd(FILE *f, int nat_network, int from_media) {
         "set LOG=%SystemRoot%\\AppSandbox\\setup.log\r\n",
         f);
     if (from_media) fputs("mkdir \"%SystemRoot%\\AppSandbox\" 2>nul\r\n", f);
-    fputs("echo === setup.cmd started === >> \"%LOG%\"\r\n", f);
+    fputs("echo === AppSandbox Guest Add-on setup started === >> \"%LOG%\"\r\n", f);
     if (asb_provision_login_setup(f) != 0) return -1;
     if (from_media) {
         fputs(
             "if exist \"%~dp0appsandbox-agent.exe\" (\r\n"
             "    copy /Y \"%~dp0appsandbox-agent.exe\" \"%SystemRoot%\\AppSandbox\\\" >> \"%LOG%\" 2>&1\r\n"
-            "    if exist \"%~dp0appsandbox-input.exe\" copy /Y \"%~dp0appsandbox-input.exe\" \"%SystemRoot%\\AppSandbox\\\" >> \"%LOG%\" 2>&1\r\n"
-            "    if exist \"%~dp0appsandbox-displays.exe\" copy /Y \"%~dp0appsandbox-displays.exe\" \"%SystemRoot%\\AppSandbox\\\" >> \"%LOG%\" 2>&1\r\n"
-            "    if exist \"%~dp0appsandbox-clipboard.exe\" copy /Y \"%~dp0appsandbox-clipboard.exe\" \"%SystemRoot%\\AppSandbox\\\" >> \"%LOG%\" 2>&1\r\n"
-            "    if exist \"%~dp0appsandbox-clipboard-reader.exe\" copy /Y \"%~dp0appsandbox-clipboard-reader.exe\" \"%SystemRoot%\\AppSandbox\\\" >> \"%LOG%\" 2>&1\r\n"
-            "    if exist \"%~dp0appsandbox-audio.exe\" copy /Y \"%~dp0appsandbox-audio.exe\" \"%SystemRoot%\\AppSandbox\\\" >> \"%LOG%\" 2>&1\r\n"
+#define COPY_HELPER(name) \
+            "    if exist \"%~dp0" name "\" copy /Y \"%~dp0" name "\" \"%SystemRoot%\\AppSandbox\\\" >> \"%LOG%\" 2>&1\r\n"
+            ASB_WIN_GUEST_HELPERS(COPY_HELPER)
+#undef COPY_HELPER
             "    \"%SystemRoot%\\AppSandbox\\appsandbox-agent.exe\" --install >> \"%LOG%\" 2>&1\r\n"
             ")\r\n", f);
     } else {
@@ -379,9 +378,7 @@ int asb_provision_setup_cmd(FILE *f, int nat_network, int from_media) {
             f);
     }
     if (nat_network && asb_provision_nat_setup(f) != 0) return -1;
-    fputs(
-        "echo === setup.cmd finished === >> \"%LOG%\"\r\n",
-        f);
+    fputs("echo === AppSandbox Guest Add-on setup finished === >> \"%LOG%\"\r\n", f);
     return ferror(f) ? -1 : 0;
 }
 

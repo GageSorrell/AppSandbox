@@ -160,14 +160,21 @@ class Client:
     def shutdown(self, name=None, *, vm_id=None): return self._req("POST", (self._vm_path(name,vm_id=vm_id) + "/shutdown"))
     def stop(self, name=None, *, vm_id=None):     return self._req("POST", (self._vm_path(name,vm_id=vm_id) + "/stop"))
     def delete_vm(self, name=None, *, vm_id=None):return self._req("POST", (self._vm_path(name,vm_id=vm_id) + "/delete"))
+    def guest_update(self, name=None, *, vm_id=None):
+        """Update the Guest Add-on in a running Windows VM from this host's installation.
+        (200, {"upToDate": True, ...}) if the guest already has it; otherwise (202, ...),
+        and status()["guestUpdate"]["state"] reports progress until it is "succeeded" or "failed"."""
+        return self._req("POST", self._vm_path(name,vm_id=vm_id) + "/guestUpdate")
 
     def create(self, **cfg):
         return self._req("POST", "/vms", cfg)
 
     def edit(self, name=None, *, vm_id=None, **fields):
-        """Change config on a STOPPED VM. Honors ramMb/cpuCores/gpuMode/networkMode
-        (same ranges as create); name is fixed at create and any other key is ignored.
-        Returns (status, body) -- 409 if the VM is running."""
+        """Edit VM configuration and return (status, body).
+
+        Send showDesktopInfo by itself to edit a running Windows guest.
+        Hardware, network, and taskbar badge changes require a stopped VM.
+        """
         return self._req("PUT", self._vm_path(name,vm_id=vm_id), fields)
 
     def create_template(self,**cfg):

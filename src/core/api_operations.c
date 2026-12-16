@@ -12,7 +12,10 @@
 #define OP(name,description,method,path,properties,required) \
     "{\"name\":\"" name "\",\"description\":\"" description "\",\"method\":\"" method "\",\"path\":\"" path "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" properties "},\"required\":[" required "],\"additionalProperties\":false}}"
 #define CONFIG "\"name\":" STR ",\"osType\":" OS_TYPE ",\"imagePath\":" IMAGE ",\"diskDirectory\":" STR ",\"templateName\":" STR ",\"templateId\":" STR ",\"ramMb\":" RAM ",\"hddGb\":" DISK ",\"cpuCores\":" INT ",\"gpuMode\":" INT ",\"gpuId\":" STR ",\"networkMode\":" INT ",\"netAdapter\":" STR ",\"adminUser\":" STR ",\"adminPass\":" STR ",\"testMode\":" BOOL ",\"sshEnabled\":" BOOL ",\"sshDeployKey\":" BOOL ",\"isTemplate\":" BOOL
-#define EDIT "\"ramMb\":{\"type\":\"integer\",\"minimum\":4096,\"description\":\"Even MB, at least 4096.\"},\"cpuCores\":" INT ",\"gpuMode\":" INT ",\"gpuId\":" STR ",\"networkMode\":" INT
+#define EDIT "\"ramMb\":{\"type\":\"integer\",\"minimum\":4096,\"description\":\"Even MB, at least 4096.\"},\"cpuCores\":" INT ",\"gpuMode\":" INT ",\"gpuId\":" STR ",\"networkMode\":" INT \
+    ",\"taskbarBadge\":{\"type\":\"boolean\",\"description\":\"Windows guests on Windows hosts (capability taskbarBadge): badge the host taskbar buttons of guest windows shown on the host desktop with the host accent color. Default true. Applies at the next start.\"}" \
+    ",\"taskbarBadgeGrayscale\":{\"type\":\"boolean\",\"description\":\"Windows guests on Windows hosts (capability taskbarBadge): draw that badge in grays only. Default false. Applies at the next start.\"}" \
+    ",\"showDesktopInfo\":{\"type\":\"boolean\",\"description\":\"Windows guests on either host. Defaults to true. Can be edited while running and is sent again when the guest reconnects.\"}"
 #define INPUT_ACTIONS "\"actions\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":128,\"items\":{\"type\":\"object\",\"properties\":{\"type\":{\"enum\":[\"move\",\"click\",\"button\",\"text\",\"unicode\",\"key\",\"scroll\"]},\"x\":" INT ",\"y\":" INT ",\"width\":" INT ",\"height\":" INT ",\"button\":" INT ",\"text\":" STR ",\"scan\":" INT ",\"down\":" BOOL ",\"extended\":" BOOL ",\"delta\":" INT "},\"required\":[\"type\"],\"additionalProperties\":false}}"
 
 const char *asb_api_operations_json(void)
@@ -23,7 +26,7 @@ const char *asb_api_operations_json(void)
         OP("vm_list","List VMs and their persistent VM IDs.","GET","/vms","","") ","
         OP("vm_status","Read a VM by its persistent VM ID.","GET","/vm-ids/{vm_id}",VM,"\"vm_id\"") ","
         OP("vm_create","Create a VM; validation and asynchronous provisioning are owned by the API.","POST","/vms",CONFIG,"\"name\",\"osType\"") ","
-        OP("vm_edit","Edit a stopped VM configuration.","PUT","/vm-ids/{vm_id}",VM "," EDIT,"\"vm_id\"") ","
+        OP("vm_edit","Edit VM configuration. Send showDesktopInfo by itself to edit it while the Windows VM is running.","PUT","/vm-ids/{vm_id}",VM "," EDIT,"\"vm_id\"") ","
         OP("vm_start","Start a VM. Set openDisplay to false for windowless use. Snapshot and branch options require the host capability.","POST","/vm-ids/{vm_id}/start",VM ",\"snapIndex\":" INT ",\"branchIndex\":" INT ",\"branchName\":" STR ",\"openDisplay\":" BOOL,"\"vm_id\"") ","
         OP("vm_shutdown","Request graceful VM shutdown.","POST","/vm-ids/{vm_id}/shutdown",VM,"\"vm_id\"") ","
         OP("vm_stop","Force-stop a VM.","POST","/vm-ids/{vm_id}/stop",VM,"\"vm_id\"") ","
@@ -36,6 +39,7 @@ const char *asb_api_operations_json(void)
         OP("display_configure","Configure an open viewer's fullscreen mode, supported with existing VMs. The optional automaticallyDisableExtraDisplays setting requires an updated Windows guest and is saved inside the VM. Provide at least one setting. Changes are asynchronous; read display_status to confirm.","PUT","/vm-ids/{vm_id}/display",VM ",\"automaticallyDisableExtraDisplays\":" BOOL ",\"fullscreen\":" BOOL,"\"vm_id\"") ","
         OP("display_open","Open or focus the local VM viewer when a host desktop is available.","POST","/vm-ids/{vm_id}/display",VM,"\"vm_id\"") ","
         OP("display_close","Close the local viewer without finishing agent input work.","DELETE","/vm-ids/{vm_id}/display",VM,"\"vm_id\"") ","
+        OP("vm_guest_update","Update the Guest Add-on in a running Windows VM from this host's installation (capability guestUpdate). The VM must have been started by an AppSandbox version with this capability. Returns 200 with upToDate true if the guest already has this host's package; otherwise 202, and the guestUpdate field of vm_status reports progress until its state is succeeded or failed. The guest's agent service restarts during the update.","POST","/vm-ids/{vm_id}/guestUpdate",VM,"\"vm_id\"") ","
         OP("send_sas","Request Ctrl+Alt+Del in a Windows guest. Requires display_status.sasSupported. Asynchronous acceptance does not confirm that Windows displayed the security screen; guest failures are logged.","POST","/vm-ids/{vm_id}/sas",VM,"\"vm_id\"") ","
         OP("snapshot_list","Read snapshots, branches, and the current pointer.","GET","/vm-ids/{vm_id}/snapshots",VM,"\"vm_id\"") ","
         OP("snapshot_take","Take a snapshot of a stopped VM.","POST","/vm-ids/{vm_id}/snapshots",VM ",\"name\":" STR,"\"vm_id\"") ","

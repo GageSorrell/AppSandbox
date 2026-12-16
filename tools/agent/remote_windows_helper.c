@@ -296,6 +296,7 @@ uint32_t asb_rw_helper_capabilities(const AsbRwHelperOps *ops, uint32_t base)
         ops->normalize && ops->icon) {
         base |= ASB_RW_CAP_GEOMETRY;
         if (ops->foreground && ops->activate && ops->desktop) base |= ASB_RW_CAP_ACTIVATION;
+        if (ops->corner) base |= ASB_RW_CAP_CORNERS;
     }
     return base;
 }
@@ -303,6 +304,58 @@ uint32_t asb_rw_helper_capabilities(const AsbRwHelperOps *ops, uint32_t base)
 static int geometry_enabled(const AsbRwHelper *h)
 {
     return (h->negotiated.capabilities & ASB_RW_CAP_GEOMETRY) && (h->capabilities & ASB_RW_CAP_GEOMETRY);
+}
+
+/* ---- corner style ------------------------------------------------------------------------- */
+
+static int corners_enabled(const AsbRwHelper *h)
+{
+    return geometry_enabled(h) && (h->negotiated.capabilities & ASB_RW_CAP_CORNERS) &&
+           (h->capabilities & ASB_RW_CAP_CORNERS) && h->ops.corner;
+}
+
+/* DWM_WINDOW_CORNER_PREFERENCE for an ASB_RW_CORNERS_* style (0 = leave the window's own). */
+static uint32_t corner_preference(uint32_t style)
+{
+    return style == ASB_RW_CORNERS_ROUND ? 2u /* DWMWCP_ROUND */
+         : style == ASB_RW_CORNERS_SQUARE ? 1u /* DWMWCP_DONOTROUND */ : 0u;
+}
+
+/* Puts back the preference the window had before the helper changed it. */
+static void corner_restore(AsbRwHelper *h, AsbRwHelperWindow *w)
+{
+    if (!w->corner_applied || !h->ops.corner) return;
+    uint32_t original = w->corner_original;
+    h->ops.corner(h->ops.ctx, (HWND)(ULONG_PTR)w->hwnd, 1, &original);   /* fails harmlessly once destroyed */
+    w->corner_applied = 0;
+}
+
+/* Gives a tracked root / owned window the requested preference (or restores its own on LEAVE). */
+static void corner_apply(AsbRwHelper *h, AsbRwHelperWindow *w)
+{
+    uint32_t want = corners_enabled(h) ? corner_preference(h->corner_style) : 0u;
+    if (!want) { corner_restore(h, w); return; }
+    if (w->corner_applied == want) return;
+    HWND hwnd = (HWND)(ULONG_PTR)w->hwnd;
+    if (!w->corner_applied) {
+        uint32_t own = 0;
+        if (!h->ops.corner(h->ops.ctx, hwnd, 0, &own)) own = 0;   /* DWMWCP_DEFAULT */
+        w->corner_original = own;
+    }
+    uint32_t value = want;
+    if (h->ops.corner(h->ops.ctx, hwnd, 1, &value)) w->corner_applied = want;
+    else if (!w->corner_applied) helper_log(h, "id=%016llx corner preference refused", (unsigned long long)w->id);
+}
+
+static void handle_corners(AsbRwHelper *h, uint32_t request_id, const AsbRwCorners *cmd)
+{
+    if (!corners_enabled(h)) {
+        send_error(h, request_id, ASB_RW_ERR_UPGRADE_REQUIRED, ASB_RW_CORNER_STYLE);
+        return;
+    }
+    if (h->corner_style != cmd->style)
+        helper_log(h, "corner style %u -> %u", h->corner_style, cmd->style);
+    h->corner_style = cmd->style;   /* applied (or undone) by the next tick's window tracking */
 }
 
 /* Window of a current surface (the root or one of its owned/popup windows) of a shared root.
@@ -505,7 +558,8 @@ static void track_window(AsbRwHelper *h, AsbRwHelperWindow *w)
     UINT show = 0;
     memset(&st, 0, sizeof(st));
     if (!h->ops.window_state(h->ops.ctx, hwnd, FALSE, &st, &show)) return;
-    int limits = !w->limits_tick || h->now_ms - w->limits_tick >= ASB_RW_HELPER_LIMITS_MS || st.dpi != w->limits_dpi;
+    corner_apply(h, w);
+    int limits =!w->limits_tick || h->now_ms - w->limits_tick >= ASB_RW_HELPER_LIMITS_MS || st.dpi != w->limits_dpi;
     if (limits && !(st.flags & ASB_RW_WS_HUNG)) {
         AsbRwWindowState lim;
         UINT ignored = 0;
@@ -565,7 +619,10 @@ static void track_windows(AsbRwHelper *h)
         }
     }
     for (uint32_t i = 0; i < ASB_RW_HELPER_MAX_STATES; ++i)
-        if (h->windows[i].id && !h->windows[i].seen) memset(&h->windows[i], 0, sizeof(h->windows[i]));
+        if (h->windows[i].id && !h->windows[i].seen) {
+            corner_restore(h, &h->windows[i]);   /* no longer shared: its own corners again */
+            memset(&h->windows[i], 0, sizeof(h->windows[i]));
+        }
 }
 
 /* ---- activation (eh6.7) ------------------------------------------------------------------- */
@@ -957,6 +1014,8 @@ uint32_t asb_rw_helper_open(AsbRwHelper *h, const AsbRwHelperOps *ops, AsbRwShar
         h->capabilities &= ~ASB_RW_CAP_ACTIVATION;
     if (!(supported & ASB_RW_CAP_GEOMETRY))
         h->capabilities &= ~ASB_RW_CAP_GUEST_SELECTOR;   /* selector rows need the icon op */
+    if (!(supported & ASB_RW_CAP_CORNERS))
+        h->capabilities &= ~ASB_RW_CAP_CORNERS;
     if (!session_tag || !h->facts || !h->events || !h->rx || !h->tx || !h->out || !h->roots || !h->targets || !h->claimed ||
         !h->windows || !h->icons) {
         asb_rw_helper_close(h);
@@ -1023,6 +1082,9 @@ uint32_t asb_rw_helper_receive(AsbRwHelper *h, const uint8_t *bytes, size_t len)
         return ASB_RW_OK;
     case ASB_RW_HIT_TEST_REQUEST:
         handle_hit_test(h, header.request_id, &h->rx->hit_test);
+        return ASB_RW_OK;
+    case ASB_RW_CORNER_STYLE:
+        handle_corners(h, header.request_id, &h->rx->corners);
         return ASB_RW_OK;
     case ASB_RW_ACTIVATE_REQUEST:
         handle_activate(h, header.request_id, &h->rx->activate);
@@ -1105,6 +1167,8 @@ void asb_rw_helper_close(AsbRwHelper *h)
         for (uint32_t r = 0; r < ASB_RW_SHARE_MAX; ++r)
             if (h->roots[r].root_id && h->ops.capture) h->ops.capture(h->ops.ctx, h->roots[r].root_id, NULL, 0);
     }
+    if (h->windows)   /* windows keep running after the session: give back their own corners */
+        for (uint32_t i = 0; i < ASB_RW_HELPER_MAX_STATES; ++i) corner_restore(h, &h->windows[i]);
     if (h->share && h->facts) {
         /* Selections end with the session. Wire IDs die with it. */
         asb_rw_share_restore_all(h->share);

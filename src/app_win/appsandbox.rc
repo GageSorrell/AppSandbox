@@ -1,3 +1,9 @@
+#include <windows.h>
 #include "resource.h"
 
+// Rasterized from the three AppSandbox SVGs in the repository root.
+// Monochrome uses the Windows primary foreground: white on dark, 89% black on light.
 IDI_APPSANDBOX ICON "appsandbox.ico"
+IDI_APPSANDBOX_FLUENT ICON "appsandbox-fluent.ico"
+IDI_APPSANDBOX_MONO_LIGHT ICON "appsandbox-mono-light.ico"
+IDI_APPSANDBOX_MONO_DARK ICON "appsandbox-mono-dark.ico"

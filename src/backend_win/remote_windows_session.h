@@ -115,10 +115,10 @@ extern "C" {
 /* Capabilities this host offers, and the subset proxies need from the guest. */
 #define ASB_RW_HOST_CAPS (ASB_RW_CAP_INVENTORY | ASB_RW_CAP_SELECTION | ASB_RW_CAP_PRIVATE_DISPLAY | \
                           ASB_RW_CAP_FRAMES_CPU | ASB_RW_CAP_FRAMES_GPU | ASB_RW_CAP_POPUPS | ASB_RW_CAP_GEOMETRY | \
-                          ASB_RW_CAP_ACTIVATION | ASB_RW_CAP_GUEST_SELECTOR)
+                          ASB_RW_CAP_ACTIVATION | ASB_RW_CAP_GUEST_SELECTOR | ASB_RW_CAP_CORNERS)
 #define ASB_RW_PROXY_REQUIRED (ASB_RW_CAP_INVENTORY | ASB_RW_CAP_SELECTION | ASB_RW_CAP_PRIVATE_DISPLAY | \
                                ASB_RW_CAP_FRAMES_CPU | ASB_RW_CAP_POPUPS | ASB_RW_CAP_GEOMETRY)
-#define ASB_RW_HOST_VERSION ((1u << 16) | (3u << 8) | 0u)   /* 1.3.0: drag and drop (eh6.9) */
+#define ASB_RW_HOST_VERSION ((1u << 16) | (4u << 8) | 0u)   /* 1.4.0: corner style */
 
 /* Initial facts for a new proxy (from the inventory entry). */
 typedef struct AsbRwProxyInit {
@@ -160,6 +160,9 @@ typedef struct AsbRwSessionOps {
        "the guest took the pointer for a guest -> host drag: release the proxy's mouse capture". */
     uint32_t file_caps;
     void (*drag_capture)(void *ctx);
+    /* Corner style for the guest's shared framed windows (ASB_RW_CORNERS_*), sent after HELLO when
+       the guest supports ASB_RW_CAP_CORNERS; asb_rw_session_set_corners changes it later. */
+    uint32_t corner_style;
 } AsbRwSessionOps;
 
 typedef struct AsbRwHostOwnedMove {
@@ -317,6 +320,9 @@ void asb_rw_session_tick(AsbRwSession *s, uint64_t now_ms);
 /* Selector / API side. ASB_RW_ERR_UPGRADE_REQUIRED when the guest cannot host proxies. */
 uint32_t asb_rw_session_select(AsbRwSession *s, uint64_t id, int select);
 uint32_t asb_rw_session_restore_all(AsbRwSession *s);
+/* Corner style for the guest's shared framed windows (ASB_RW_CORNERS_*). Sent now when the guest
+   supports it; otherwise remembered for the next HELLO. Older guests keep their own corners. */
+void asb_rw_session_set_corners(AsbRwSession *s, uint32_t style);
 
 /* Native proxy events. */
 void asb_rw_session_resize(AsbRwSession *s, uint64_t id, uint32_t show, int32_t width, int32_t height);

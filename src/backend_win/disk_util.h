@@ -26,6 +26,8 @@ HRESULT vhdx_copy(const wchar_t *path, const wchar_t *source_path,
 HRESULT vhdx_get_identifiers(const wchar_t *path, GUID *identifier, GUID *parent);
 
 HRESULT vhdx_get_virtual_size(const wchar_t *path, ULONGLONG *size_bytes);
+/* Sum host storage for the active VHDX and every resolved backing file. */
+BOOL vhdx_get_chain_allocation(const wchar_t *path, ULONGLONG *used_bytes);
 
 /* Shrinking is rejected. Pass the child path, never the shared template path. */
 HRESULT vhdx_grow(const wchar_t *path, ULONGLONG size_gb);

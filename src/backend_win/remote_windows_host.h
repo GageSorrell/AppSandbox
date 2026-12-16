@@ -39,6 +39,9 @@ typedef struct AsbRwHostConfig {
     void (*log)(void *ctx, const char *message);
     void (*changed)(void *ctx);     /* eh6.8: inventory/selection/state changed (any thread; post only) */
     void *ctx;
+    BOOL taskbar_badge;             /* badge the taskbar buttons of guest windows (VM setting) */
+    BOOL badge_grayscale;           /* ... in grays only */
+    BOOL round_corners;             /* DWM rounded corners on framed proxies (VM setting) */
 } AsbRwHostConfig;
 
 AsbRwHost *asb_rw_host_start(const AsbRwHostConfig *config);

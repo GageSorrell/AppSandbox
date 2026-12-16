@@ -37,6 +37,9 @@
  *   alpha through composition swap chains, 1 guest pixel = 1 host pixel.
  *   A modal owned window disables the root proxy, so the system's own modal rules apply. Close
  *   forwards SC_CLOSE to the guest; the proxy stays until the guest window really closes.
+ *   With config.taskbar_badge the root's taskbar button carries the Remote Windows badge
+ *   (ITaskbarList3 overlay), set again on every TaskbarButtonCreated (Explorer restarts) and
+ *   redrawn on accent/theme/DPI broadcasts.
  *
  * Input and clipboard (eh6.7)
  *   Keyboard and client-area mouse input of the proxy with host activation go through the VM's
@@ -95,6 +98,16 @@ typedef struct AsbRwManagerConfig {
        drag_stop is called once at manager stop. */
     int (*drag_start)(void *ctx, uint64_t cookie);
     void (*drag_stop)(void *ctx);
+    /* Taskbar badge (remote_windows_badge.h): an overlay on the taskbar button of every root proxy
+       in the host accent color, redrawn when the accent or the taskbar DPI changes. badge_grayscale
+       draws it in grays only. Both off when zero. */
+    uint32_t taskbar_badge;
+    uint32_t badge_grayscale;
+    /* Corner style (ASB_RW_CORNERS_*): ROUND / SQUARE gives framed proxies (roots and owned
+       dialogs) DWMWCP_ROUND / DWMWCP_DONOTROUND and asks the guest helper to give the shared guest
+       windows the same preference (ASB_RW_CAP_CORNERS), so the captured frame and the host window
+       agree. LEAVE (0) changes neither side. Popups are never changed. */
+    uint32_t corner_style;
 } AsbRwManagerConfig;
 
 /* Window properties of every proxy surface window (eh6.9): the owning manager's drag cookie and
@@ -146,6 +159,7 @@ typedef struct AsbRwProxyInfo {
     uint64_t presented;
     uint32_t content_w, content_h;  /* size of the newest root frame */
     uint32_t window_flags;          /* last WINDOW_STATE flags (ASB_RW_WS_*) */
+    uint32_t badged;                /* taskbar badge set on the root's taskbar button */
     uint32_t count;
     AsbRwProxySurfaceInfo surfaces[ASB_RW_MAX_SURFACES];
 } AsbRwProxyInfo;
@@ -162,6 +176,9 @@ uint32_t asb_rw_manager_restore_all(AsbRwManager *m);
 HICON asb_rw_manager_icon(AsbRwManager *m, uint64_t id);
 /* The VM's input arbitration changed (any thread; posts to the manager). */
 void asb_rw_manager_input_changed(AsbRwManager *m);
+/* Changes the corner style (ASB_RW_CORNERS_*) of existing and future proxies and of the guest's
+   shared windows (any thread; posts to the manager). */
+void asb_rw_manager_set_corners(AsbRwManager *m, uint32_t style);
 
 #ifdef __cplusplus
 }

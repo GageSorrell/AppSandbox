@@ -11,6 +11,9 @@
 #include <cguid.h>
 #include "vm_display.h"
 #include "ui.h"
+#include "app_logo.h"
+#include "viewer_chrome.h"
+#include "winui_host.h"
 #include <ole2.h>
 #include <oleauto.h>
 #include <ocidl.h>   /* IConnectionPointContainer */
@@ -351,7 +354,8 @@ struct VmDisplay {
     UINT_PTR            token;
     HWND                hwnd;          /* main display window           */
     HWND                ax_hwnd;       /* child hosting ActiveX control */
-    HWND                btn_toggle;    /* session mode toggle button    */
+    HWND                btn_toggle;    /* session button if the UI runtime is unavailable */
+    ViewerChrome        *chrome;
     HWND                main_hwnd;     /* parent app window for notifications */
     volatile BOOL       running;
     BOOL                enhanced_mode; /* TRUE = EnhancedSession pipe   */
@@ -678,6 +682,26 @@ static void STDMETHODCALLTYPE CB_OnConnectorError(
 
 /* Fully tear down and rebuild the RDP ActiveX control + pipe connector.
    The RDP control can't be reused after disconnect. */
+static int display_toolbar_height(VmDisplay *d)
+{
+    return d->chrome ? (int)viewer_chrome_height_px(d->chrome) :
+        MulDiv(TOOLBAR_HEIGHT, GetDpiForWindow(d->hwnd), USER_DEFAULT_SCREEN_DPI);
+}
+
+static UINT display_view_menu(VmDisplay *d)
+{
+    RECT anchor;
+    if (!viewer_chrome_menu_anchor(d->chrome, IDC_CHROME_VIEW, &anchor)) return 0;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return 0;
+    AppendMenuW(menu, MF_STRING | (d->enhanced_mode ? MF_CHECKED : MF_UNCHECKED),
+        IDC_BTN_SESSION_TOGGLE, L"Enhanced Session");
+    UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY,
+        anchor.left, anchor.bottom, 0, d->hwnd, NULL);
+    DestroyMenu(menu);
+    return command;
+}
+
 static void display_reconnect(VmDisplay *d)
 {
     wchar_t pipe_path[512];
@@ -725,10 +749,11 @@ static void display_reconnect(VmDisplay *d)
     /* 5. Destroy and recreate the ActiveX host window (clean slate) */
     if (d->ax_hwnd) DestroyWindow(d->ax_hwnd);
     GetClientRect(d->hwnd, &rc);
+    int toolbar_height = display_toolbar_height(d);
     d->ax_hwnd = CreateWindowExW(
         0, L"Static", L"",
         WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
-        0, TOOLBAR_HEIGHT, rc.right, rc.bottom - TOOLBAR_HEIGHT,
+        0, toolbar_height, rc.right, max(0, rc.bottom - toolbar_height),
         d->hwnd, NULL, d->hInstance, NULL);
 
     /* 6. Create fresh MsRdpClient10 */
@@ -806,8 +831,8 @@ static void display_reconnect(VmDisplay *d)
         ui_log(L"RDP reconnecting via %s...", pipe_path);
 
     /* Update button text */
-    SetWindowTextW(d->btn_toggle,
-        d->enhanced_mode ? L"Basic Session" : L"Enhanced Session");
+    if (d->btn_toggle)
+        SetWindowTextW(d->btn_toggle, d->enhanced_mode ? L"Basic Session" : L"Enhanced Session");
 }
 
 /* ==================================================================
@@ -822,6 +847,8 @@ static DWORD WINAPI display_thread_proc(LPVOID param)
     HRESULT hr;
     RECT rc;
     MSG msg;
+    BOOL winui = FALSE;
+    BOOL shortcut_down = FALSE;
 
     /* Initialize COM/OLE for this thread (STA required for ActiveX) */
     hr = OleInitialize(NULL);
@@ -854,20 +881,27 @@ static DWORD WINAPI display_thread_proc(LPVOID param)
         goto fail;
     }
 
-    /* ---- Toolbar with session toggle button ---- */
+    app_logo_attach(d->hwnd);
 
+    winui = d->ole_inited && SUCCEEDED(asb_winui_thread_start());
+    if (winui) {
+        ViewerChromeConfig chrome = {FALSE, FALSE, 0};
+        d->chrome = viewer_chrome_create(d->hwnd, &chrome);
+    }
     GetClientRect(d->hwnd, &rc);
-    d->btn_toggle = CreateWindowExW(0, L"BUTTON", L"Enhanced Session",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        4, 2, 150, TOOLBAR_HEIGHT - 4,
-        d->hwnd, (HMENU)(INT_PTR)IDC_BTN_SESSION_TOGGLE, d->hInstance, NULL);
+    if (!d->chrome)
+        d->btn_toggle = CreateWindowExW(0, L"BUTTON", L"Enhanced Session",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            4, 2, 150, display_toolbar_height(d) - 4,
+            d->hwnd, (HMENU)(INT_PTR)IDC_BTN_SESSION_TOGGLE, d->hInstance, NULL);
 
     /* ---- Child window to host the ActiveX RDP control ---- */
 
+    int toolbar_height = display_toolbar_height(d);
     d->ax_hwnd = CreateWindowExW(
         0, L"Static", L"",
         WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
-        0, TOOLBAR_HEIGHT, rc.right, rc.bottom - TOOLBAR_HEIGHT,
+        0, toolbar_height, rc.right, max(0, rc.bottom - toolbar_height),
         d->hwnd, NULL, d->hInstance, NULL);
 
     if (!d->ax_hwnd) {
@@ -963,11 +997,33 @@ show_window:
     SetTimer(d->hwnd, IDT_RDP_POLL, RDP_POLL_MS, NULL);
 
     /* ---- Message pump (runs until WM_QUIT) ---- */
-    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+    int result;
+    while ((result = GetMessageW(&msg, NULL, 0, 0)) > 0) {
+        if (d->chrome && msg.wParam == VK_F6) {
+            if (msg.message == WM_KEYDOWN && (shortcut_down ||
+                ((GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_SHIFT) & 0x8000)))) {
+                if (!shortcut_down) {
+                    if (viewer_chrome_has_focus(d->chrome)) {
+                        viewer_chrome_dismiss_flyouts(d->chrome);
+                        HWND guest = GetWindow(d->ax_hwnd, GW_CHILD);
+                        SetFocus(guest ? guest : d->ax_hwnd);
+                    } else viewer_chrome_focus(d->chrome);
+                    shortcut_down = TRUE;
+                }
+                continue;
+            }
+            if (msg.message == WM_KEYUP && shortcut_down) {
+                shortcut_down = FALSE;
+                continue;
+            }
+        }
+        if (asb_winui_pretranslate(&msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
+    if (result < 0 && d->hwnd) SendMessageW(d->hwnd, WM_CLOSE, 0, 0);
+    if (winui) asb_winui_thread_stop();
     if (d->ole_inited) OleUninitialize();
     return 0;
 
@@ -980,6 +1036,7 @@ fail:
     if (d->ax_hwnd)       DestroyWindow(d->ax_hwnd);
     if (d->hwnd)          DestroyWindow(d->hwnd);
     d->running = FALSE;
+    if (winui) asb_winui_thread_stop();
     if (d->ole_inited) OleUninitialize();
     return 1;
 }
@@ -1136,23 +1193,43 @@ static LRESULT CALLBACK display_wnd_proc(
         return 0;
 
     case WM_DESTROY:
-        if (d) d->hwnd = NULL;
+        if (d) {
+            viewer_chrome_destroy(d->chrome);
+            d->chrome = NULL;
+            d->hwnd = NULL;
+        }
         PostQuitMessage(0);  /* Exit display thread message pump */
         return 0;
 
+    case WM_DPICHANGED: {
+        const RECT *bounds = (const RECT *)lp;
+        SetWindowPos(hwnd, NULL, bounds->left, bounds->top, bounds->right - bounds->left,
+            bounds->bottom - bounds->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        return 0;
+    }
     case WM_SIZE:
-        if (d && d->ax_hwnd) {
+        if (d) {
             RECT rc;
             GetClientRect(hwnd, &rc);
-            MoveWindow(d->ax_hwnd, 0, TOOLBAR_HEIGHT,
-                       rc.right, rc.bottom - TOOLBAR_HEIGHT, TRUE);
+            int toolbar_height = display_toolbar_height(d);
+            viewer_chrome_layout(d->chrome, rc.right);
+            if (d->btn_toggle) MoveWindow(d->btn_toggle, 4, 2, 150, toolbar_height - 4, TRUE);
+            if (d->ax_hwnd) MoveWindow(d->ax_hwnd, 0, toolbar_height,
+                rc.right, max(0, rc.bottom - toolbar_height), TRUE);
         }
         return 0;
 
     case WM_COMMAND:
-        if (d && LOWORD(wp) == IDC_BTN_SESSION_TOGGLE) {
-            d->enhanced_mode = !d->enhanced_mode;
-            display_reconnect(d);
+        if (d && d->running) {
+            UINT command = LOWORD(wp);
+            if (command == IDC_CHROME_VIEW && d->chrome && (ViewerChrome *)lp == d->chrome)
+                command = display_view_menu(d);
+            else if (command != IDC_BTN_SESSION_TOGGLE || !d->btn_toggle || (HWND)lp != d->btn_toggle)
+                break;
+            if (command == IDC_BTN_SESSION_TOGGLE && d->running) {
+                d->enhanced_mode = !d->enhanced_mode;
+                display_reconnect(d);
+            }
             return 0;
         }
         break;

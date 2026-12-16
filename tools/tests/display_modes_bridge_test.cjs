@@ -18,6 +18,7 @@ const context = vm.createContext({
     DisplayResolution: require('../../web/display-resolution.js'),
     setEditDisplayResolution() {},
     editDisplayAvailable(vm) {return !context.hostBridge.isMac && vm.osType === 'windows11';},
+    editRemoteWindowsAvailable() { return false; }, setEditTaskbarBadge() {},
     window: {}, hostBridge: {isMac: false}, hostDisplayCapabilities: null, editVmState: null,
     vms: [initial], rowCache: {'vm-1': {querySelector() { return {}; }}},
     sendCmd(action) { commands.push(action); },

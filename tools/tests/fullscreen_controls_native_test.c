@@ -13,7 +13,7 @@ struct FakeView { FakeVtbl *lpVtbl; };
 typedef struct AgentOverlay {
     BOOL closed,ready,finished,waiting,fullscreen,pinned;
     int state,layout_revision,fullscreen_zone;
-    RECT bounds,menu_bounds,exit_bounds,options_bounds,button_bounds;
+    RECT bounds,menu_bounds,exit_bounds,button_bounds;
     double dpi;
     UINT mouse_buttons;
     HWND render;
@@ -33,7 +33,7 @@ int main(void)
     layout(&s,visible);
     CHECK(agent_overlay_hit_test(&s,(POINT){820,30}));
     CHECK(agent_overlay_hit_test(&s,(POINT){730,30}));
-    CHECK(agent_overlay_hit_test(&s,(POINT){740,120}));
+    CHECK(!agent_overlay_hit_test(&s,(POINT){740,120})); /* ox..oh: the retired web options menu (kco.2) */
     CHECK(!agent_overlay_hit_test(&s,(POINT){800,30})); /* gap */
     CHECK(!agent_overlay_hit_test(&s,(POINT){200,600}));
     agent_overlay_cancel_input(&s);
@@ -42,7 +42,7 @@ int main(void)
     layout(&s,visible);CHECK(IsRectEmpty(&s.exit_bounds)); /* delayed old layout */
     layout(&s,L"{\"layoutRevision\":1,\"fx\":404,\"fy\":8,\"fw\":36,\"fh\":36}");
     CHECK(agent_overlay_hit_test(&s,(POINT){820,30}));
-    CHECK(IsRectEmpty(&s.options_bounds) && IsRectEmpty(&s.button_bounds));
+    CHECK(IsRectEmpty(&s.button_bounds));
     agent_overlay_set_pinned(&s,TRUE);CHECK(s.pinned && updates==1 && s.layout_revision==3);
     layout(&s,L"{\"layoutRevision\":2,\"fx\":404,\"fy\":8,\"fw\":36,\"fh\":36}");
     CHECK(IsRectEmpty(&s.exit_bounds)); /* intermediate cancel reply */

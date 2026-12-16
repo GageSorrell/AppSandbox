@@ -266,6 +266,8 @@ static BOOL save_vm_list(void) {
         fprintf(f, "CpuCores=%d\n", g_vms[i].cpu_cores);
         if (vm_is_windows_idx(i))
             fprintf(f, "WindowsStorageController=%d\n", g_vms[i].windows_storage_controller);
+        if (g_vms[i].desktop_info_disabled)
+            fprintf(f, "ShowDesktopInfo=0\n");
         fprintf(f, "GpuMode=%d\n", g_vms[i].gpu_mode);
         fprintf(f, "NetworkMode=%d\n", g_vms[i].network_mode);
         if (g_vms[i].mac_address[0])
@@ -385,6 +387,8 @@ static void load_vm_list(void) {
             strlcpy(vm->mac_address, line + 11, sizeof(vm->mac_address));
         else if (strncmp(line, "TestMode=", 9) == 0)
             vm->test_mode = (atoi(line + 9) != 0);
+        else if (strncmp(line, "ShowDesktopInfo=", 16) == 0)
+            vm->desktop_info_disabled = !strcmp(line + 16, "0");
         else if (strncmp(line, "AdminUser=", 10) == 0)
             strlcpy(vm->admin_user, line + 10, sizeof(vm->admin_user));
         else if (strncmp(line, "SshEnabled=", 11) == 0)
@@ -680,7 +684,10 @@ static void start_agent_for(int idx) {
         /* Windows guest: reach the agent over ivshmem ch1 (no vsock). */
         AsbIvshmemTransport *t = g_transport_refs[idx];
         if (!t) { post_log("[%s] No ivshmem transport; agent not started", g_vms[idx].name); return; }
-        agent = [[VmAgentMac alloc] initWithName:nsName ivshmemTransport:t];
+        QemuVm *qemu = g_qemu_refs[idx];
+        agent = [[VmAgentMac alloc] initWithName:nsName ivshmemTransport:t
+            diskURL:[VmDir diskImageURLFor:nsName] ramMb:g_vms[idx].ram_mb
+            diskGb:g_vms[idx].hdd_gb runStartMs:qemu.runStartMs];
         agent.onIddStatusChange = ^(BOOL ready) {
             int i = vm_index_of(vm_id);
             if (i < 0 || g_vms[i].run_id != runId || !g_vms[i].running) return;
@@ -703,6 +710,7 @@ static void start_agent_for(int idx) {
         agent = [[VmAgentMac alloc] initWithName:nsName socketDevice:vsock];
     }
     agent.sshEnabled = g_vms[idx].ssh_enabled;
+    agent.showDesktopInfo = !g_vms[idx].desktop_info_disabled;
     agent.onOnlineChange = ^(BOOL online) {
         int i = vm_index_of(vm_id);
         if (i < 0 || g_vms[i].run_id != runId || !g_vms[i].running) return;
@@ -2151,6 +2159,24 @@ int asb_mac_vm_edit(AsbVmId vm_id, const char *field, const char *value) {
     if (!vm_id || !field || !value) return BACKEND_ERR_INVALID_ARG;
     int idx = vm_index_of(vm_id);
     if (idx < 0) return BACKEND_ERR_NOT_FOUND;
+    if (strcmp(field, "showDesktopInfo") == 0) {
+        BOOL enabled = strcmp(value, "true") == 0;
+        AsbVmMac *vm = &g_vms[idx];
+        if (!vm_is_windows_idx(idx) || vm->is_template || (!enabled && strcmp(value, "false")))
+            return BACKEND_ERR_INVALID_ARG;
+        BOOL previous = vm->desktop_info_disabled;
+        if (previous == !enabled) return BACKEND_OK;
+        vm->desktop_info_disabled = !enabled;
+        if (!save_vm_list()) {
+            vm->desktop_info_disabled = previous;
+            return BACKEND_ERR_FAILED;
+        }
+        VmAgentMac *agent = g_agent_refs[idx];
+        agent.showDesktopInfo = enabled;
+        post_event(CORE_VM_EVENT_STATE_CHANGED, vm_id, 0, NULL);
+        post_list_changed();
+        return BACKEND_OK;
+    }
     if (g_vms[idx].running) return BACKEND_ERR_ALREADY_RUNNING;
     if (g_vms[idx].starting || asb_mac_vm_is_building(&g_vms[idx])) return BACKEND_ERR_NOT_READY;
 
@@ -2243,6 +2269,7 @@ NSDictionary *asb_mac_vm_snapshot(const AsbVmMac *vm) {
         @"nestedVirtualization": @NO,
         @"gpuMode":         @(vm->gpu_mode),
         @"gpuName":         isWindows ? @"Software (WARP)" : [HostInfo hostGpuName],
+        @"showDesktopInfo": isWindows && !vm->is_template ? @(!vm->desktop_info_disabled) : NSNull.null,
         @"networkMode":     @(vm->network_mode),
         @"netAdapter":      @"",
         @"isTemplate":      @(vm->is_template),

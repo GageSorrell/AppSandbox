@@ -17,7 +17,7 @@
 #include "ui.h"
 #include "asb_events.h"
 #include "asb_core.h"          /* full API incl. internal VmInstance */
-#include "webview2_bridge.h"   /* json_get_string/int/bool for request bodies */
+#include "ui_json.h"
 #include "prereq.h"            /* prereq_check_all -> VirtualMachinePlatform check */
 #include "vm_display_idd.h"    /* IDD display window, opened on demand via the API */
 #include "headless_vm.h"
@@ -266,6 +266,40 @@ static const char *derive_state(VmInstance *v)
     return "online";
 }
 
+static const char *guest_update_state_name(int state)
+{
+    switch (state) {
+    case HCS_GUEST_UPDATE_PENDING:    return "pending";
+    case HCS_GUEST_UPDATE_COPYING:    return "copying";
+    case HCS_GUEST_UPDATE_INSTALLING: return "installing";
+    case HCS_GUEST_UPDATE_SUCCEEDED:  return "succeeded";
+    case HCS_GUEST_UPDATE_FAILED:     return "failed";
+    default:                          return "none";
+    }
+}
+
+static int append_optional_str(char *out, int cap, int pos, const char *s)
+{
+    if (!s[0]) return pos + sprintf_s(out + pos, cap - pos, "null");
+    return append_json_str(out, cap, pos, s);
+}
+
+/* ,"guestUpdate":{...} for Windows VMs, ,"guestUpdate":null otherwise. */
+static int append_guest_update_json(char *out, int cap, int pos, VmInstance *v)
+{
+    AsbGuestUpdateStatus gu;
+    if (!asb_vm_guest_update_status((AsbVm)v, &gu))
+        return pos + sprintf_s(out + pos, cap - pos, ",\"guestUpdate\":null");
+    pos += sprintf_s(out + pos, cap - pos, ",\"guestUpdate\":{\"state\":\"%s\",\"available\":%s,\"installedPackage\":",
+                     guest_update_state_name(gu.state), gu.available ? "true" : "false");
+    pos = append_optional_str(out, cap, pos, gu.installed);
+    pos += sprintf_s(out + pos, cap - pos, ",\"targetPackage\":");
+    pos = append_optional_str(out, cap, pos, gu.target);
+    pos += sprintf_s(out + pos, cap - pos, ",\"message\":");
+    pos = append_json_str(out, cap, pos, gu.message);
+    return pos + sprintf_s(out + pos, cap - pos, "}");
+}
+
 /* Cheap per-VM status object (no disk I/O -- snapshot tree is a separate route). */
 static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
 {
@@ -298,6 +332,17 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
     pos = append_wstr(out, cap, pos, v->gpu_id);
     pos += sprintf_s(out + pos, cap - pos, ",\"gpuName\":");
     pos = append_wstr(out, cap, pos, v->gpu_name);
+    {
+        BOOL badge = FALSE, gray = FALSE;   /* null: the guest's windows are never shown on the host */
+        BOOL applies = asb_vm_get_taskbar_badge((AsbVm)v, &badge, &gray);
+        pos += sprintf_s(out + pos, cap - pos, ",\"taskbarBadge\":%s,\"taskbarBadgeGrayscale\":%s",
+            !applies ? "null" : badge ? "true" : "false", !applies ? "null" : gray ? "true" : "false");
+    }
+    BOOL show_desktop_info;
+    BOOL desktop_info_available = asb_vm_get_show_desktop_info((AsbVm)v, &show_desktop_info);
+    pos += sprintf_s(out + pos, cap - pos, ",\"showDesktopInfo\":%s",
+        !desktop_info_available ? "null" : show_desktop_info ? "true" : "false");
+    pos = append_guest_update_json(out, cap, pos, v);
     pos += sprintf_s(out + pos, cap - pos, "}");
     return pos;
 }
@@ -1560,22 +1605,28 @@ static int handle_request(PHTTP_REQUEST req)
                 wchar_t gpu_id[512] = {0};
                 int iv, gpu_mode = GPU_DEFAULT; BOOL has_gpu;
                 HRESULT hr = S_OK;
-                /* config is locked while building or running -- return a clean 409,
-                   not the generic 500 that asb_vm_set_*'s E_ACCESSDENIED would
-                   produce. The GUI likewise disables the edit control while a VM is
-                   building or running (web/app.js makeIconCell !running && !bld). */
-                if (inst->building_vhdx) {
+                if (!validate_body(body)) {
+                    send_err(req->RequestId, 400, "Bad Request", "invalid_arg", "Invalid field types or JSON body.");
+                    return 0;
+                }
+                int show_desktop_info;
+                BOOL has_desktop_info = api_json_get_bool(body, L"showDesktopInfo", &show_desktop_info);
+                if (has_desktop_info && !asb_vm_get_show_desktop_info(vm, NULL)) {
+                    send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
+                             "showDesktopInfo applies only to Windows guests.");
+                    return 0;
+                }
+                ApiJson live_edit;
+                ApiJsonToken live_tokens[3]; /* Object, key, and boolean. */
+                BOOL live_only = has_desktop_info &&
+                    api_json_parse(&live_edit, body, live_tokens, ARRAYSIZE(live_tokens));
+                if (!live_only && inst->building_vhdx) {
                     send_err(req->RequestId, 409, "Conflict", "vm_building",
                              "cannot edit a VM while it is building/staging; wait for the build to finish");
                     return 0;
                 }
-                if (inst->running) {
+                if (!live_only && inst->running) {
                     send_err(req->RequestId, 409, "Conflict", "vm_running", "cannot edit a running VM; stop it first");
-                    return 0;
-                }
-                if (!validate_body(body)) {
-                    send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
-                             "Request body must contain valid UTF-8 JSON without NUL bytes.");
                     return 0;
                 }
                 has_gpu = api_json_has_key(body, L"gpuMode") || api_json_has_key(body, L"gpuId");
@@ -1590,9 +1641,6 @@ static int handle_request(PHTTP_REQUEST req)
                     }
                 }
                 /* name is the guest hostname -- fixed at create, NOT editable. */
-                if (!validate_body(body)) {
-                    send_err(req->RequestId,400,"Bad Request","invalid_arg","Invalid field types or JSON body.");return 0;
-                }
                 if (api_json_get_int(body,L"ramMb",&iv)) {
                     const char *error=asb_api_validate_ram_mb(iv);
                     if (error) { send_err(req->RequestId,400,"Bad Request","invalid_arg",error);return 0; }
@@ -1600,6 +1648,20 @@ static int handle_request(PHTTP_REQUEST req)
                 if ((api_json_get_int(body,L"cpuCores",&iv) && iv<1) ||
                     (api_json_get_int(body,L"networkMode",&iv) && (iv<0 || iv>3))) {
                     send_err(req->RequestId,400,"Bad Request","invalid_arg","Invalid RAM, CPU, or network setting.");return 0;
+                }
+                /* Taskbar badge of guest windows shown on the host: Windows guests only. Omitted
+                   fields keep their saved values (validate_body already checked the types). */
+                BOOL badge_on = FALSE, badge_gray = FALSE;
+                int badge_value, has_badge = api_json_has_key(body, L"taskbarBadge"),
+                    has_badge_gray = api_json_has_key(body, L"taskbarBadgeGrayscale");
+                if (has_badge || has_badge_gray) {
+                    if (!asb_vm_get_taskbar_badge(vm, &badge_on, &badge_gray)) {
+                        send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
+                                 "taskbarBadge and taskbarBadgeGrayscale apply only to Windows guests.");
+                        return 0;
+                    }
+                    if (api_json_get_bool(body, L"taskbarBadge", &badge_value)) badge_on = badge_value != 0;
+                    if (api_json_get_bool(body, L"taskbarBadgeGrayscale", &badge_value)) badge_gray = badge_value != 0;
                 }
                 if (api_json_get_int(body, L"ramMb", &iv)) {
                     hr = asb_vm_set_ram(vm, (DWORD)iv);
@@ -1619,7 +1681,11 @@ static int handle_request(PHTTP_REQUEST req)
                     if (iv < 0 || iv > 3) { send_err(req->RequestId, 400, "Bad Request", "invalid_arg", "networkMode must be 0 (None), 1 (NAT), 2 (External), or 3 (Internal)"); return 0; }
                     hr = asb_vm_set_network(vm, iv);
                 }
-                asb_save();
+                if ((has_badge || has_badge_gray) && SUCCEEDED(hr))
+                    hr = asb_vm_set_taskbar_badge(vm, badge_on, badge_gray);
+                if (!live_only) asb_save();
+                if (has_desktop_info && SUCCEEDED(hr))
+                    hr = asb_vm_set_show_desktop_info(vm, show_desktop_info != 0);
                 if (SUCCEEDED(hr)) {
                     append_vm_json(buf, sizeof(buf), 0, inst);
                     send_json(req->RequestId, 200, "OK", buf);
@@ -1702,6 +1768,47 @@ static int handle_request(PHTTP_REQUEST req)
             else if (FAILED(result))
                 send_err(req->RequestId, 409, "Conflict", "busy", "the guest agent is busy; retry shortly");
             else send_json(req->RequestId, 202, "Accepted", "{\"ok\":true,\"accepted\":true}");
+            return 0;
+        }
+
+        if (wcscmp(sub, L"guestUpdate") == 0) {
+            char package[40] = "";
+            char vm_text[ASB_VM_ID_TEXT_SIZE];
+            BOOL up_to_date = FALSE;
+            HRESULT result;
+            if (verb != HttpVerbPOST) {
+                send_err(req->RequestId, 405, "Method Not Allowed", "method", "use POST to update the Guest Add-on");
+                return 0;
+            }
+            result = asb_vm_guest_update(vm, package, &up_to_date);
+            if (SUCCEEDED(result)) {
+                asb_vm_id_format(vm_id, vm_text);
+                sprintf_s(buf, sizeof(buf),
+                    "{\"ok\":true,\"accepted\":%s,\"action\":\"guestUpdate\",\"name\":\"%s\",\"id\":\"%s\","
+                    "\"packageId\":\"%s\",\"upToDate\":%s}",
+                    up_to_date ? "false" : "true", nu, vm_text, package, up_to_date ? "true" : "false");
+                send_json(req->RequestId, up_to_date ? 200 : 202, up_to_date ? "OK" : "Accepted", buf);
+            } else if (result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)) {
+                send_err(req->RequestId, 409, "Conflict", "not_supported", "Guest Add-on updates apply only to Windows VMs.");
+            } else if (result == HRESULT_FROM_WIN32(ERROR_NOT_READY)) {
+                send_err(req->RequestId, 409, "Conflict", "not_ready", "Start the VM and wait for its guest agent to come online.");
+            } else if (result == HRESULT_FROM_WIN32(ERROR_INVALID_STATE)) {
+                send_err(req->RequestId, 409, "Conflict", "restart_required",
+                         "This VM was started without the update shares. Shut it down and start it again with this version of AppSandbox.");
+            } else if (result == HRESULT_FROM_WIN32(ERROR_BUSY)) {
+                send_err(req->RequestId, 409, "Conflict", "busy", "A Guest Add-on update is already in progress for this VM.");
+            } else if (result == HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH)) {
+                send_err(req->RequestId, 409, "Conflict", "agent_too_old",
+                         "This VM's Guest Add-on is too old to update itself. Update it by hand once (see VM-UPGRADE.md).");
+            } else if (result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)) {
+                send_err(req->RequestId, 500, "Internal Server Error", "operation_failed",
+                         "This AppSandbox installation is missing Guest Add-on files in its resources or drivers folder.");
+            } else {
+                AsbGuestUpdateStatus gu;
+                asb_vm_guest_update_status(vm, &gu);
+                send_err(req->RequestId, 500, "Internal Server Error", "operation_failed",
+                         gu.message[0] ? gu.message : "The guest agent didn't accept the update.");
+            }
             return 0;
         }
 

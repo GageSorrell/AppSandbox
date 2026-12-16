@@ -63,5 +63,9 @@
 
 /* Application icon */
 #define IDI_APPSANDBOX          1
+#define IDI_APPSANDBOX_FLUENT  2
+#define IDI_APPSANDBOX_MONO_LIGHT 3
+#define IDI_APPSANDBOX_MONO_DARK  4
+
 
 #endif /* RESOURCE_H */

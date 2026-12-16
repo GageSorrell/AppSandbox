@@ -191,11 +191,13 @@
     <ClCompile Include="src\backend_win\snapshot.c" />
     <ClCompile Include="src\backend_win\vmms_cert.c" />
     <ClCompile Include="src\backend_win\vm_agent.c" />
+    <ClCompile Include="src\backend_win\guest_update_host.c" />
     <ClCompile Include="src\backend_win\prereq.c" />
     <ClCompile Include="src\backend_win\vm_ssh_proxy.c" />
     <ClCompile Include="src\backend_win\vm_clipboard.c" />
     <ClCompile Include="src\backend_win\clipboard_file.c" />
     <ClCompile Include="tools\transport\asb_clipboard_temp.c" />
+    <ClCompile Include="tools\transport\asb_desktop_info.c" />
     <ClCompile Include="src\backend_win\hcs_services.c" />
     <ClCompile Include="tools\transport\asb_remote_windows.c" />
   </ItemGroup>
@@ -203,6 +205,7 @@
     <ClInclude Include="src\backend_win\display_settings.h" />
     <ClInclude Include="src\backend_win\display_modes.h" />
     <ClInclude Include="tools\transport\asb_display_resolutions.h" />
+    <ClInclude Include="tools\transport\asb_desktop_info.h" />
     <ClInclude Include="src\core\api_json.h" />
     <ClInclude Include="src\core\asb_events.h" />
     <ClInclude Include="src\core\win_file_hash.h" />
@@ -226,6 +229,7 @@
     <ClInclude Include="src\backend_win\snapshot.h" />
     <ClInclude Include="src\backend_win\vmms_cert.h" />
     <ClInclude Include="src\backend_win\vm_agent.h" />
+    <ClInclude Include="src\backend_win\guest_update_host.h" />
     <ClInclude Include="src\backend_win\prereq.h" />
     <ClInclude Include="src\backend_win\vm_ssh_proxy.h" />
     <ClInclude Include="src\backend_win\vm_clipboard.h" />

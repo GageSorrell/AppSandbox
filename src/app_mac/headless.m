@@ -708,6 +708,10 @@ static NSDictionary *api_vm_snapshot(const AsbVmMac *vm)
     NSArray *fields=[NSJSONSerialization JSONObjectWithData:[@(asb_api_vm_fields_json()) dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
     NSMutableDictionary *result=[NSMutableDictionary dictionary];
     for (NSString *field in fields) result[field]=snapshot[field] ?: @"";
+    /* Windows-host settings (capability taskbarBadge is false here). */
+    result[@"taskbarBadge"]=NSNull.null;
+    result[@"taskbarBadgeGrayscale"]=NSNull.null;
+    result[@"guestUpdate"]=NSNull.null;   /* capability guestUpdate is false here */
     return result;
 }
 
@@ -1203,15 +1207,23 @@ static int handle_request(int fd, HttpReq *r) {
                 else     send_json(fd, 200, "OK", json_str(st));
                 return 0;
             }
-            if (isPUT) {   /* edit -- VM must be stopped (and not installing) */
+            if (isPUT) {
                 NSDictionary *b = requestBody;
                 if ([b[@"gpuId"] length]) { send_501(fd,@"GPU selection");return 0; }
+                BOOL liveOnly = b.count == 1 && b[@"showDesktopInfo"] != nil;
                 __block int conflict = 0;
                 on_main(^{
                     AsbVmMac *v = asb_mac_vm_find_by_id(vm_id);
-                    if (v && asb_mac_vm_is_building(v)) conflict = 2;
-                    else if (v && v->running)  conflict = 1;
+                    if (b[@"showDesktopInfo"] && v &&
+                        strcasecmp(v->os_type, "Windows") != 0) conflict = 3;
+                    else if (!liveOnly && v && asb_mac_vm_is_building(v)) conflict = 2;
+                    else if (!liveOnly && v && v->running) conflict = 1;
                 });
+                if (conflict == 3) {
+                    send_err(fd, 400, "Bad Request", @"invalid_arg",
+                             @"showDesktopInfo applies only to Windows guests.");
+                    return 0;
+                }
                 if (conflict == 2) {
                     send_err(fd, 409, "Conflict", @"vm_building",
                              @"cannot edit a VM while it is installing; wait for the install to finish");
@@ -1244,6 +1256,10 @@ static int handle_request(int fd, HttpReq *r) {
                         return 0;
                     }
                 }
+                if (b[@"taskbarBadge"] || b[@"taskbarBadgeGrayscale"]) {
+                    send_501(fd, @"Taskbar badge settings");   /* Windows hosts only */
+                    return 0;
+                }
                 if (b[@"networkMode"]) {
                     int iv = [b[@"networkMode"] intValue];
                     if (iv != 1) {
@@ -1261,7 +1277,11 @@ static int handle_request(int fd, HttpReq *r) {
                         int frc = asb_mac_vm_edit(vm_id, field.UTF8String, val.UTF8String);
                         if (frc != BACKEND_OK) rc = frc;
                     }
-                    asb_mac_save();
+                    if (!liveOnly) asb_mac_save();
+                    if (rc == BACKEND_OK && b[@"showDesktopInfo"]) {
+                        const char *value = [b[@"showDesktopInfo"] boolValue] ? "true" : "false";
+                        rc = asb_mac_vm_edit(vm_id, "showDesktopInfo", value);
+                    }
                     AsbVmMac *v = asb_mac_vm_find_by_id(vm_id);
                     if (v) st = api_vm_snapshot(v);
                 });
@@ -1355,6 +1375,11 @@ static int handle_request(int fd, HttpReq *r) {
             else if (result != ASB_OK)
                 send_err(fd, 409, "Conflict", @"busy", @"the guest agent is busy; retry shortly");
             else send_json(fd, 202, "Accepted", @"{\"ok\":true,\"accepted\":true}");
+            return 0;
+        }
+
+        if ([sub isEqualToString:@"guestUpdate"]) {   /* Windows hosts only (capability guestUpdate) */
+            send_501(fd, sub);
             return 0;
         }
 

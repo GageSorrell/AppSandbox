@@ -6,6 +6,12 @@
 
 typedef struct VmDisplayIdd VmDisplayIdd;
 
+/* Posted to main_hwnd by the viewer's Power menu (AppSandbox-kco.2): wParam = VM_DISPLAY_POWER_*,
+   lParam = the VM's unique id. The UI thread closes the VM's displays, then shuts down or stops the
+   VM, exactly like the shutdownVm/stopVm actions; the viewer never destroys itself. */
+#define WM_VM_DISPLAY_POWER (WM_APP + 20)
+enum { VM_DISPLAY_POWER_SHUTDOWN = 1, VM_DISPLAY_POWER_STOP = 2 };
+
 /* Create IDD display window for VM. Connects to VM's AF_HYPERV channels
    (:0002 frames, :0003 input, :0005 clipboard writer, :0006 clipboard reader)
    and renders received frames via D3D11.

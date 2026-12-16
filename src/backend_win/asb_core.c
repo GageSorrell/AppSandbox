@@ -683,10 +683,11 @@ done:
     return error;
 }
 
-static BOOL save_vm_list(void)
+static SRWLOCK g_config_write_lock = SRWLOCK_INIT;
+
+/* Only publish a live setting after the atomic replacement succeeds. */
+static BOOL write_vm_list(const VmInstance *desktop_info_vm, BOOL desktop_info_disabled)
 {
-    if (g_config_load_failed) return FALSE;
-    asb_events_changed();
     wchar_t path[MAX_PATH], temporary[MAX_PATH], directory[MAX_PATH];
     FILE *f;
     int i;
@@ -697,13 +698,9 @@ static BOOL save_vm_list(void)
     wchar_t *slash = wcsrchr(directory, L'\\');
     if (!slash) return FALSE;
     *slash = 0;
-    if (!GetTempFileNameW(directory, L"asb", 0, temporary)) {
-        asb_alert(L"Cannot save VM configuration; the previous file was preserved.");
-        return FALSE;
-    }
+    if (!GetTempFileNameW(directory, L"asb", 0, temporary)) return FALSE;
     if (_wfopen_s(&f, temporary, L"w,ccs=UTF-8") != 0 || !f) {
         DeleteFileW(temporary);
-        asb_alert(L"Cannot save VM configuration; the previous file was preserved.");
         return FALSE;
     }
 
@@ -768,6 +765,24 @@ static BOOL save_vm_list(void)
             fwprintf(f, L"SshPubKey=%s\n", VM_AT(i).ssh_pubkey);
         if (VM_AT(i).install_complete)
             fwprintf(f, L"InstallComplete=1\n");
+        if (VM_AT(i).taskbar_badge_off)
+            fwprintf(f, L"TaskbarBadge=0\n");
+        if (&VM_AT(i) == desktop_info_vm ? desktop_info_disabled :
+            InterlockedCompareExchange(&VM_AT(i).desktop_info_disabled, 0, 0))
+            fwprintf(f, L"ShowDesktopInfo=0\n");
+        if (!VM_AT(i).is_template && VM_AT(i).desktop_run_start_ms &&
+            _wcsicmp(VM_AT(i).os_type, L"Windows") == 0) {
+            static const GUID empty = {0};
+            wchar_t runtime[39];
+            if (memcmp(&VM_AT(i).desktop_run_id, &empty, sizeof(empty)) &&
+                StringFromGUID2(&VM_AT(i).desktop_run_id, runtime, ARRAYSIZE(runtime)))
+                fwprintf(f, L"DesktopRun=%s,%llu,%u\n", runtime,
+                    VM_AT(i).desktop_run_start_ms, (unsigned)VM_AT(i).desktop_gpu_pv);
+        }
+        if (VM_AT(i).taskbar_badge_gray)
+            fwprintf(f, L"TaskbarBadgeGrayscale=1\n");
+        if (VM_AT(i).rw_round_corners)
+            fwprintf(f, L"RoundRemoteWindowCorners=1\n");
         fwprintf(f, L"\n");
     }
 
@@ -783,8 +798,18 @@ static BOOL save_vm_list(void)
     if (ok && MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return TRUE;
     DeleteFileW(temporary);
-    asb_alert(L"Cannot save VM configuration; the previous file was preserved.");
     return FALSE;
+}
+
+static BOOL save_vm_list(void)
+{
+    if (g_config_load_failed) return FALSE;
+    AcquireSRWLockExclusive(&g_config_write_lock);
+    BOOL saved = write_vm_list(NULL, FALSE);
+    ReleaseSRWLockExclusive(&g_config_write_lock);
+    asb_events_changed();
+    if (!saved) asb_alert(L"Cannot save VM configuration; the previous file was preserved.");
+    return saved;
 }
 
 /* ---- Persistence: load VM list ---- */
@@ -952,6 +977,25 @@ static void load_vm_list(void)
             wcsncpy_s(vm->ssh_pubkey, 512, line + 10, _TRUNCATE);
         else if (wcsncmp(line, L"InstallComplete=", 16) == 0)
             vm->install_complete = (_wtoi(line + 16) != 0);
+        else if (wcsncmp(line, L"TaskbarBadge=", 13) == 0)
+            vm->taskbar_badge_off = (_wtoi(line + 13) == 0);
+        else if (wcsncmp(line, L"ShowDesktopInfo=", 16) == 0)
+            vm->desktop_info_disabled = !wcscmp(line + 16, L"0");
+        else if (wcsncmp(line, L"DesktopRun=", 11) == 0) {
+            wchar_t runtime[39];
+            ULONGLONG start;
+            unsigned gpu;
+            if (swscanf_s(line + 11, L"%38[^,],%llu,%u", runtime, (unsigned)ARRAYSIZE(runtime),
+                          &start, &gpu) == 3 && gpu <= ASB_DESKTOP_GPU_ON &&
+                SUCCEEDED(CLSIDFromString(runtime, &vm->desktop_run_id))) {
+                vm->desktop_run_start_ms = start;
+                vm->desktop_gpu_pv = (AsbDesktopGpu)gpu;
+            }
+        }
+        else if (wcsncmp(line, L"TaskbarBadgeGrayscale=", 22) == 0)
+            vm->taskbar_badge_gray = (_wtoi(line + 22) != 0);
+        else if (wcsncmp(line, L"RoundRemoteWindowCorners=", 25) == 0)
+            vm->rw_round_corners = (_wtoi(line + 25) != 0);
     }
 
     fclose(f);
@@ -1407,7 +1451,9 @@ static DWORD WINAPI start_vm_thread(LPVOID param)
 
     asb_log(L"Starting VM \"%s\"...", vm->name);
     hr = hcs_start_vm(vm);
-    if (wcscmp(vm->gpu_id, args->config.gpu_id) != 0) save_vm_list();
+    if (wcscmp(vm->gpu_id, args->config.gpu_id) != 0 ||
+        (SUCCEEDED(hr) && _wcsicmp(vm->os_type, L"Windows") == 0))
+        save_vm_list();
     if (FAILED(hr)) {
         asb_log(L"Error: Failed to start VM (0x%08X)", hr);
         if (hr == (HRESULT)0x800705AF)
@@ -1833,6 +1879,9 @@ done:
                     hcs_unregister_vm_callback(heap_inst);
                     inst->handle = heap_inst->handle;
                     inst->runtime_id = heap_inst->runtime_id;
+                    inst->desktop_run_id = heap_inst->desktop_run_id;
+                    inst->desktop_run_start_ms = heap_inst->desktop_run_start_ms;
+                    inst->desktop_gpu_pv = heap_inst->desktop_gpu_pv;
                     inst->running = TRUE;
                     inst->gpu_mode = heap_inst->gpu_mode;
                     wcscpy_s(inst->gpu_id, ARRAYSIZE(inst->gpu_id), heap_inst->gpu_id);
@@ -4103,7 +4152,9 @@ ASB_API HRESULT asb_vm_start(AsbVm vm, int snap_idx, int branch_idx,
     } else {
         BOOL selected_gpu = inst->gpu_id[0] != L'\0';
         HRESULT hr = hcs_start_vm(inst);
-        if (selected_gpu && !inst->gpu_id[0]) save_vm_list();
+        if ((selected_gpu && !inst->gpu_id[0]) ||
+            (SUCCEEDED(hr) && _wcsicmp(inst->os_type, L"Windows") == 0))
+            save_vm_list();
         if (hr == (HRESULT)0x80370110L && inst->handle) {
             hcs_terminate_vm(inst);
             hcs_close_vm(inst);
@@ -4493,6 +4544,68 @@ ASB_API HRESULT asb_vm_set_network(AsbVm vm, int mode)
     if (VM_AT(idx).running || VM_AT(idx).building_vhdx || VM_AT(idx).starting) return E_ACCESSDENIED;
     if (mode < 0 || mode > 3) return E_INVALIDARG;
     VM_AT(idx).network_mode = mode;
+    save_vm_list();
+    notify_state(vm, VM_AT(idx).running, g_state_ud);
+    return S_OK;
+}
+
+/* Remote Windows taskbar badge preferences; applied when the VM next starts. */
+ASB_API HRESULT asb_vm_set_taskbar_badge(AsbVm vm, BOOL enabled, BOOL grayscale)
+{
+    int idx = vm_index_of(vm);
+    if (idx < 0) return E_INVALIDARG;
+    if (VM_AT(idx).running || VM_AT(idx).building_vhdx || VM_AT(idx).starting) return E_ACCESSDENIED;
+    if ((enabled != TRUE && enabled != FALSE) || (grayscale != TRUE && grayscale != FALSE)) return E_INVALIDARG;
+    VM_AT(idx).taskbar_badge_off = !enabled;
+    VM_AT(idx).taskbar_badge_gray = grayscale;
+    save_vm_list();
+    notify_state(vm, VM_AT(idx).running, g_state_ud);
+    return S_OK;
+}
+
+ASB_API BOOL asb_vm_get_taskbar_badge(AsbVm vm, BOOL *enabled, BOOL *grayscale)
+{
+    int idx = vm_index_of(vm);
+    if (enabled) *enabled = FALSE;
+    if (grayscale) *grayscale = FALSE;
+    if (idx < 0 || VM_AT(idx).is_template || !hcs_guest_has_remote_windows(VM_AT(idx).os_type)) return FALSE;
+    if (enabled) *enabled = !VM_AT(idx).taskbar_badge_off;
+    if (grayscale) *grayscale = VM_AT(idx).taskbar_badge_gray;
+    return TRUE;
+}
+
+ASB_API BOOL asb_vm_get_show_desktop_info(AsbVm vm, BOOL *enabled)
+{
+    VmInstance *inst = vm_inst(vm);
+    if (!inst || inst->is_template || _wcsicmp(inst->os_type, L"Windows") != 0)
+        return FALSE;
+    if (enabled) *enabled = !InterlockedCompareExchange(&inst->desktop_info_disabled, 0, 0);
+    return TRUE;
+}
+
+ASB_API HRESULT asb_vm_set_show_desktop_info(AsbVm vm, BOOL enabled)
+{
+    if (!asb_vm_get_show_desktop_info(vm, NULL)) return E_INVALIDARG;
+    VmInstance *inst = vm_inst(vm);
+    const BOOL disabled = !enabled;
+    AcquireSRWLockExclusive(&g_config_write_lock);
+    BOOL changed = InterlockedCompareExchange(&inst->desktop_info_disabled, 0, 0) != disabled;
+    BOOL saved = !changed || (!g_config_load_failed && write_vm_list(inst, disabled));
+    if (changed && saved) InterlockedExchange(&inst->desktop_info_disabled, disabled);
+    ReleaseSRWLockExclusive(&g_config_write_lock);
+
+    if (changed && saved) asb_events_changed();
+    return saved ? S_OK : E_FAIL;
+}
+
+/* Remote Windows rounded proxy corners; applied when the VM next starts. */
+ASB_API HRESULT asb_vm_set_remote_windows_round_corners(AsbVm vm, BOOL enabled)
+{
+    int idx = vm_index_of(vm);
+    if (idx < 0) return E_INVALIDARG;
+    if (VM_AT(idx).running || VM_AT(idx).building_vhdx || VM_AT(idx).starting) return E_ACCESSDENIED;
+    if (enabled != TRUE && enabled != FALSE) return E_INVALIDARG;
+    VM_AT(idx).rw_round_corners = enabled;
     save_vm_list();
     notify_state(vm, VM_AT(idx).running, g_state_ud);
     return S_OK;

@@ -1091,7 +1091,9 @@ function buildRowCells(vm, i, statusTd) {
         makeIconCell('shutdown', '\u23FB', vm.running && !bld, function() { sendCmd('shutdownVm', {vmId: vm.id}); }, '', 'Request a graceful shutdown from the guest OS'),
         makeIconCell('stop', '\u2715\uFE0F', vm.running && !bld, function() { onStopVm(vmIndexById(vm.id)); }, '', 'Force power off the VM immediately (may lose unsaved guest data)'),
         makeIconCell('delete', '\uD83D\uDDD1\uFE0F', !bld, function() { onDeleteVm(vmIndexById(vm.id)); }, vm.running ? 'running' : '', 'Delete this VM and its virtual disks'),
-        makeIconCell('edit', '\u270F\uFE0F', !vm.running && !bld, function() { openEditVmModal(vmIndexById(vm.id)); }, '', 'Edit VM configuration — VM must be stopped'),
+        makeIconCell('edit', '\u270F\uFE0F', editDesktopInfoAvailable(vm) || (!vm.running && !bld),
+            function() { openEditVmModal(vmIndexById(vm.id)); }, '',
+            editDesktopInfoAvailable(vm) ? 'Edit VM settings' : 'Edit VM configuration — VM must be stopped'),
     );
     return cells;
 }
@@ -1248,7 +1250,7 @@ function vmIndexById(id) {
 
 function openEditVmModal(idx) {
     var vm = vms[idx];
-    if (!vm || vm.running || vm.starting || vm.buildingVhdx) return;
+    if (!vm || (editVmHardwareLocked(vm) && !editDesktopInfoAvailable(vm))) return;
     editVmState = { id: vm.id, name: vm.name, initial: Object.assign({}, vm), previousFocus: rowCache[vm.id].querySelector('.edit') };
     editVmState.initial.displayResolution = DisplayResolution.normalized(vm.displayResolution);
     editVmState.customSelected = {windowed:false, fullscreen:false};
@@ -1266,9 +1268,14 @@ function openEditVmModal(idx) {
     document.getElementById('edit-cpu-cores').value = vm.cpuCores;
     setGpuSelection('edit-gpu-mode', vm);
     document.getElementById('edit-net-mode').value = String(vm.networkMode);
+    document.getElementById('edit-remote-windows-settings').hidden = !editRemoteWindowsAvailable(vm);
+    document.getElementById('edit-desktop-info-settings').hidden = !editDesktopInfoAvailable(vm);
+    editVmState.initial.showDesktopInfo = vm.showDesktopInfo !== false;
+    document.getElementById('edit-show-desktop-info').checked = editVmState.initial.showDesktopInfo;
+    setEditTaskbarBadge(vm);
     updateEditVmModal();
     document.getElementById('edit-vm-overlay').classList.add('active');
-    document.getElementById('edit-ram-size').focus();
+    document.getElementById(editVmHardwareLocked(vm) ? 'edit-show-desktop-info' : 'edit-ram-size').focus();
 }
 
 function closeEditVmModal() {
@@ -1290,6 +1297,25 @@ function restoreVmModalFocus(state, selector) {
 
 function editDisplayAvailable(vm) {
     return !hostBridge.isMac && vm && vm.osType === 'windows11';
+}
+
+function editDesktopInfoAvailable(vm) {
+    return vm && vm.osType === 'windows11' && !vm.isTemplate;
+}
+
+function editVmHardwareLocked(vm) {
+    return vm.running || vm.buildingVhdx || vm.starting;
+}
+
+/* Remote Windows taskbar badge (guests whose windows the host can show). */
+var TASKBAR_BADGE_FIELDS = { taskbarBadge: 'edit-taskbar-badge', taskbarBadgeGrayscale: 'edit-taskbar-badge-grayscale' };
+function editRemoteWindowsAvailable(vm) {
+    return !hostBridge.isMac && vm && vm.remoteWindows === true;
+}
+function setEditTaskbarBadge(vm) {
+    document.getElementById('edit-taskbar-badge').checked = vm.taskbarBadge !== false;
+    document.getElementById('edit-taskbar-badge-grayscale').checked = vm.taskbarBadgeGrayscale === true;
+    document.getElementById('edit-round-remote-window-corners').checked = vm.roundRemoteWindowCorners === true;
 }
 function editResolutionPair(kind) {
     return {width:DisplayResolution.dimension(document.getElementById('edit-' + kind + '-width').value),
@@ -1371,6 +1397,13 @@ function editVmValues() {
     }
     if (editVmState && editDisplayAvailable(vms[vmIndexById(editVmState.id)]))
         values.displayResolution = editDisplayResolutionValue();
+    if (editVmState && editDesktopInfoAvailable(vms[vmIndexById(editVmState.id)]))
+        values.showDesktopInfo = document.getElementById('edit-show-desktop-info').checked;
+    if (editVmState && editRemoteWindowsAvailable(vms[vmIndexById(editVmState.id)])) {
+        values.taskbarBadge = document.getElementById('edit-taskbar-badge').checked;
+        values.taskbarBadgeGrayscale = document.getElementById('edit-taskbar-badge-grayscale').checked;
+        values.roundRemoteWindowCorners = document.getElementById('edit-round-remote-window-corners').checked;
+    }
     return values;
 }
 
@@ -1427,14 +1460,46 @@ function updateEditVmModal() {
         resolutionError = updateEditResolutionWarnings(editDisplayResolutionValue());
         if (vm.displaySettingsError) resolutionError = 'Display settings could not be read. Check the VM storage before saving.';
     }
-    var disabled = vm.running || vm.buildingVhdx || vm.starting;
+    if (editRemoteWindowsAvailable(vm)) {
+        Object.keys(TASKBAR_BADGE_FIELDS).forEach(function(field) {
+            if (vm[field] === editVmState.initial[field]) return;
+            if (values[field] !== editVmState.initial[field] && values[field] !== vm[field]) {
+                conflict = true;
+                return;
+            }
+            document.getElementById(TASKBAR_BADGE_FIELDS[field]).checked = !!vm[field];
+            editVmState.initial[field] = vm[field];
+        });
+        if (vm.roundRemoteWindowCorners !== editVmState.initial.roundRemoteWindowCorners) {
+            if (values.roundRemoteWindowCorners !== editVmState.initial.roundRemoteWindowCorners &&
+                values.roundRemoteWindowCorners !== vm.roundRemoteWindowCorners) conflict = true;
+            else {
+                document.getElementById('edit-round-remote-window-corners').checked = !!vm.roundRemoteWindowCorners;
+                editVmState.initial.roundRemoteWindowCorners = vm.roundRemoteWindowCorners;
+            }
+        }
+    }
+    var desktopInfo = document.getElementById('edit-show-desktop-info');
+    var desktopInfoAvailable = editDesktopInfoAvailable(vm);
+    var latestDesktopInfo = vm.showDesktopInfo !== false;
+    if (desktopInfoAvailable && latestDesktopInfo !== editVmState.initial.showDesktopInfo) {
+        desktopInfo.checked = latestDesktopInfo;
+        editVmState.initial.showDesktopInfo = latestDesktopInfo;
+    }
+    var locked = editVmHardwareLocked(vm);
     document.querySelectorAll('#edit-vm-overlay input, #edit-vm-overlay select').forEach(function(el) {
-        el.disabled = !!disabled;
+        el.disabled = el === desktopInfo ? !desktopInfoAvailable : !!locked;
     });
+    /* Grayscale only matters while the badge is shown. */
+    if (!document.getElementById('edit-taskbar-badge').checked)
+        document.getElementById('edit-taskbar-badge-grayscale').disabled = true;
     var values = editVmValues();
-    var error = disabled ? 'Stop the VM before editing its configuration.' :
-        conflict ? 'These settings changed in another interface. Reopen this editor to review the latest values.' : editVmValidationError(values) || resolutionError;
-    document.getElementById('edit-vm-warn').textContent = error;
+    var error = !locked && conflict ?
+        'These settings changed in another interface. Reopen this editor to review the latest values.' :
+        locked ? (desktopInfoAvailable ? '' : 'Stop the VM before editing its configuration.') :
+        editVmValidationError(values) || resolutionError;
+    document.getElementById('edit-vm-warn').textContent =
+        error || (locked && desktopInfoAvailable ? 'Stop the VM to edit the other settings.' : '');
     document.getElementById('btn-save-edit-vm').disabled = !!error;
 }
 
@@ -1444,11 +1509,18 @@ function saveEditVm() {
     if (!editVmState || document.getElementById('btn-save-edit-vm').disabled) return;
     var idx = vmIndexById(editVmState.id);
     var values = editVmValues();
+    if (editVmHardwareLocked(vms[idx])) {
+        closeEditVmModal();
+        if (values.showDesktopInfo !== (vms[idx].showDesktopInfo !== false))
+            sendCmd('editVm', {vmId:vms[idx].id, field:'showDesktopInfo', value:String(values.showDesktopInfo)});
+        return;
+    }
     if (values.ramMb !== editVmState.initial.ramMb) values.ramMb = alignRamMb(values.ramMb);
     var gpuChanged = !hostBridge.isMac &&
         gpuSelectionValue(values) !== gpuSelectionValue(editVmState.initial) &&
         gpuSelectionValue(values) !== gpuSelectionValue(vms[idx]);
     var fields = Object.keys(values).filter(function(field) {
+        if (field === 'showDesktopInfo') return values[field] !== (vms[idx].showDesktopInfo !== false);
         return field !== 'gpuMode' && field !== 'gpuId' && field !== 'displayResolution' &&
             values[field] !== editVmState.initial[field] && values[field] !== vms[idx][field];
     });

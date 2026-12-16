@@ -1,5 +1,5 @@
 /*
- * appsandbox-agent.exe — Guest-side Windows service for AppSandbox.
+ * appsandbox-agent.exe — Windows service for the AppSandbox Guest Add-on.
  *
  * Listens on a Hyper-V socket (AF_HYPERV) for commands from the host.
  * Maintains a persistent connection: sends "hello" on connect, then
@@ -9,12 +9,13 @@
  * when the host sends gpu_query_response with share metadata.
  *
  * Supports: ping, shutdown, restart, gpu_copy, gpu_query_response,
- *           gpu_none, idd_connect, set_ip.
+ *           gpu_none, idd_connect, set_ip, guest_update.
  *
  * Usage:
- *   appsandbox-agent.exe --install   Install and start the service
- *   appsandbox-agent.exe --remove    Stop and remove the service
- *   (no args)                        Run as Windows service (SCM only)
+ *   appsandbox-agent.exe --install            Install or update and start the service
+ *   appsandbox-agent.exe --remove             Stop and remove the service
+ *   appsandbox-agent.exe --apply-update <id>  Install a staged update (started by the service)
+ *   (no args)                                 Run as Windows service (SCM only)
  */
 
 #include <winsock2.h>
@@ -27,10 +28,12 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include "p9copy.h"
+#include "guest_update.h"
 #include "gl_vk_provision.h"
 #include "display_settings.h"
 #include "remote_windows_display.h"
 #include "../transport/asb_transport.h"
+#include "../transport/asb_desktop_info.h"
 #include <bcrypt.h>
 
 #pragma comment(lib, "bcrypt.lib")
@@ -73,7 +76,8 @@ static const GUID AGENT_SERVICE_GUID =
 /* ---- Service constants ---- */
 
 #define SERVICE_NAME    "AppSandboxAgent"
-#define DISPLAY_NAME    "AppSandbox Guest Agent"
+#define DISPLAY_NAME    "AppSandbox Guest Add-on"
+#define SERVICE_DESCRIPTION DISPLAY_NAME " provides communication and integration between the Windows guest and its host."
 
 static SERVICE_STATUS        g_status;
 static SERVICE_STATUS_HANDLE g_status_handle;
@@ -82,6 +86,8 @@ static AsbConn *             g_client_sock = NULL; /* Active persistent connecti
 static volatile BOOL         g_os_shutting_down = FALSE;
 static CRITICAL_SECTION      g_send_cs;     /* Protects send_line from concurrent callers */
 static HMODULE              g_sas_module;
+/* Only the control connection thread mutates this snapshot. */
+static AsbDesktopInfoState  g_desktop_info;
 static void (WINAPI *g_send_sas)(BOOL);
 
 /* ---- Logging ---- */
@@ -760,6 +766,115 @@ static void handle_gpu_query_response(AsbConn *client, int share_count)
         agent_log("Failed to create GPU copy thread (error %lu).", GetLastError());
         g_gpu_copy.copying = FALSE;
         send_line(client, "gpu_copy_error:thread creation failed");
+    }
+}
+
+/* ---- Guest Add-on update (see guest_update.h) ---- */
+
+static struct {
+    char          id[GUEST_UPDATE_ID_CAP];
+    AsbConn *     notify_sock;   /* cleared when the connection ends */
+    volatile LONG running;
+} g_guest_update;
+
+static void guest_update_notify(const char *fmt, ...)
+{
+    char line[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    line[sizeof(line) - 1] = '\0';
+    agent_log("Guest update: %s", line);
+    if (g_guest_update.notify_sock != NULL)
+        send_line(g_guest_update.notify_sock, line);
+}
+
+/* Copies the host's update shares into the staging folder, then starts the staged
+   agent with --apply-update. That process stops this service, so on success this
+   connection ends and the restarted service reports the result. */
+static DWORD WINAPI guest_update_thread(LPVOID param)
+{
+    wchar_t staging[MAX_PATH], dir[MAX_PATH], updater[MAX_PATH], cmd[MAX_PATH + 64];
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    int files = 0, rc;
+    DWORD flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB;
+    (void)param;
+
+    guest_update_notify("guest_update_progress:copying");
+    if (!guest_update_prepare_staging(staging)) {
+        guest_update_notify("guest_update_failed:%s:couldn't prepare the staging folder (%lu)",
+                            g_guest_update.id, GetLastError());
+        goto done;
+    }
+    swprintf_s(dir, MAX_PATH, L"%s\\resources", staging);
+    rc = p9_copy_share(50001, GUEST_UPDATE_SHARE_RESOURCES, dir, NULL, &files);
+    if (rc == P9_OK) {
+        int driver_files = 0;
+        swprintf_s(dir, MAX_PATH, L"%s\\drivers", staging);
+        rc = p9_copy_share(50001, GUEST_UPDATE_SHARE_DRIVERS, dir, NULL, &driver_files);
+        files += driver_files;
+    }
+    if (rc != P9_OK) {
+        guest_update_notify("guest_update_failed:%s:copying the update from the host failed (p9 error %d); "
+                            "restart the VM with this version of AppSandbox and try again", g_guest_update.id, rc);
+        goto done;
+    }
+    agent_log("Guest update: staged %d files.", files);
+
+    swprintf_s(updater, MAX_PATH, L"%s\\resources\\appsandbox-agent.exe", staging);
+    if (GetFileAttributesW(updater) == INVALID_FILE_ATTRIBUTES) {
+        guest_update_notify("guest_update_failed:%s:the update has no appsandbox-agent.exe", g_guest_update.id);
+        goto done;
+    }
+    swprintf_s(cmd, ARRAYSIZE(cmd), L"\"%s\" --apply-update %S", updater, g_guest_update.id);
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    ZeroMemory(&pi, sizeof(pi));
+    swprintf_s(dir, MAX_PATH, L"%s\\resources", staging);
+    if (!CreateProcessW(updater, cmd, NULL, NULL, FALSE, flags, NULL, dir, &si, &pi) &&
+        !CreateProcessW(updater, cmd, NULL, NULL, FALSE, flags & ~CREATE_BREAKAWAY_FROM_JOB, NULL, dir, &si, &pi)) {
+        guest_update_notify("guest_update_failed:%s:starting the updater failed (%lu)", g_guest_update.id, GetLastError());
+        goto done;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    guest_update_notify("guest_update_progress:installing");
+
+done:
+    InterlockedExchange(&g_guest_update.running, 0);
+    return 0;
+}
+
+/* Returns the reply for "guest_update:<id>". */
+static const char *guest_update_start(AsbConn *client, const char *id)
+{
+    HANDLE thread;
+    if (!guest_update_valid_id(id)) return "error:bad_id";
+    if (InterlockedCompareExchange(&g_guest_update.running, 1, 0) != 0) return "error:busy";
+    strcpy_s(g_guest_update.id, sizeof(g_guest_update.id), id);
+    g_guest_update.notify_sock = client;
+    thread = CreateThread(NULL, 0, guest_update_thread, NULL, 0, NULL);
+    if (!thread) {
+        InterlockedExchange(&g_guest_update.running, 0);
+        return "error:thread";
+    }
+    CloseHandle(thread);
+    return "ok";
+}
+
+/* Tells the host which Guest Add-on package is installed and, once, how the last
+   update went. */
+static void report_guest_package(AsbConn *client)
+{
+    char id[GUEST_UPDATE_ID_CAP + 8], result[200], line[256];
+    guest_update_installed_id(id, sizeof(id));
+    sprintf_s(line, sizeof(line), "guest_package:%s", id);
+    send_line(client, line);
+    if (guest_update_take_result(result, sizeof(result))) {
+        sprintf_s(line, sizeof(line), "guest_update_result:%s", result);
+        send_line(client, line);
     }
 }
 
@@ -2162,7 +2277,7 @@ done:
 
 static void handle_client(AsbConn *client)
 {
-    char buf[256];
+    char buf[ASB_DESKTOP_INFO_LINE_CAP + 32];
     int n;
     DWORD heartbeat_interval = 5000;     /* ms between heartbeats */
     DWORD device_check_interval = 20000; /* ms between VDD/Hyper-V device checks */
@@ -2182,11 +2297,13 @@ static void handle_client(AsbConn *client)
         g_client_sock = NULL;
         return;
     }
+    send_line(client, ASB_DESKTOP_INFO_CAPABLE);
 
     /* Report IDD driver status to host (force: always send on connect so a reconnect re-syncs) */
     report_idd_status(client, 1);
     report_display_monitor(client);
     send_line(client, g_send_sas ? "sas:supported" : "sas:unsupported");
+    report_guest_package(client);
 
     /* Initial device checks */
     ensure_vdd_running();
@@ -2251,7 +2368,8 @@ static void handle_client(AsbConn *client)
                 }
             }
 
-        agent_log("Command: %s", buf);
+        BOOL desktop_metadata = strncmp(cmd, "desktop_info:", sizeof("desktop_info:") - 1) == 0;
+        if (!desktop_metadata) agent_log("Command: %s", buf);
 
         /* Helper macro: send response with tag prefix */
         #define REPLY(msg) send_reply(client, tag, msg)
@@ -2394,6 +2512,9 @@ static void handle_client(AsbConn *client)
             /* Host re-triggered GPU copy — ask for share list */
             REPLY("gpu_query");
         }
+        else if (strncmp(cmd, "guest_update:", 13) == 0) {
+            REPLY(guest_update_start(client, cmd + 13));
+        }
         else if (strcmp(cmd, "idd_connect") == 0) {
             handle_idd_connect(client, tag);
         }
@@ -2407,6 +2528,11 @@ static void handle_client(AsbConn *client)
                 sprintf_s(response, sizeof(response), "error:sas:%lu", result);
                 REPLY(response);
             }
+        }
+        else if (desktop_metadata || !strcmp(cmd, ASB_DESKTOP_INFO_DISABLED) ||
+                 !strcmp(cmd, ASB_DESKTOP_INFO_ENABLED)) {
+            int accepted = asb_desktop_info_receive(&g_desktop_info, cmd);
+            if (tag[0]) REPLY(accepted ? "ok" : "error:desktop_info");
         }
         else if (!strcmp(cmd, "display_monitor:0") || !strcmp(cmd, "display_monitor:1")) {
             DWORD result = set_display_monitor_enabled(cmd[16] == '1');
@@ -2439,6 +2565,7 @@ static void handle_client(AsbConn *client)
         }
     }
 
+    g_guest_update.notify_sock = NULL;
     g_client_sock = NULL;
     asb_close(client);
     agent_log("Client handler exiting.");
@@ -2930,40 +3057,49 @@ static void WINAPI service_main(DWORD argc, LPSTR *argv)
 
 static int install_service(void)
 {
-    SC_HANDLE scm, svc;
+    const DWORD access = SERVICE_START | SERVICE_CHANGE_CONFIG;
+    SERVICE_DESCRIPTIONA desc = { SERVICE_DESCRIPTION };
+    int result = 1;
     char path[MAX_PATH];
+    char command[MAX_PATH + 2];
+    DWORD length = GetModuleFileNameA(NULL, path, ARRAYSIZE(path));
 
-    GetModuleFileNameA(NULL, path, MAX_PATH);
+    if (length == 0 || length >= ARRAYSIZE(path)) {
+        printf("GetModuleFileName failed: %lu\n", GetLastError());
+        return 1;
+    }
+    sprintf_s(command, sizeof(command), "\"%s\"", path);
 
-    scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_CREATE_SERVICE);
+    SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE);
     if (!scm) {
         printf("OpenSCManager failed: %lu\n", GetLastError());
         return 1;
     }
 
-    svc = CreateServiceA(scm, SERVICE_NAME, DISPLAY_NAME,
-        SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
-        SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
-        path, NULL, NULL, NULL, NULL, NULL);
-
+    SC_HANDLE svc = CreateServiceA(scm, SERVICE_NAME, DISPLAY_NAME,
+        access, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+        command, NULL, NULL, NULL, NULL, NULL);
     if (!svc) {
-        if (GetLastError() == ERROR_SERVICE_EXISTS) {
-            printf("Service already exists.\n");
-            svc = OpenServiceA(scm, SERVICE_NAME, SERVICE_START);
-        } else {
-            printf("CreateService failed: %lu\n", GetLastError());
-            CloseServiceHandle(scm);
-            return 1;
+        DWORD error = GetLastError();
+        /* The new display name may already be set on a repeated install. */
+        if (error != ERROR_SERVICE_EXISTS && error != ERROR_DUPLICATE_SERVICE_NAME) {
+            printf("CreateService failed: %lu\n", error);
+            goto done;
+        }
+        svc = OpenServiceA(scm, SERVICE_NAME, access);
+        if (!svc) {
+            printf("OpenService failed: %lu\n", GetLastError());
+            goto done;
+        }
+        if (!ChangeServiceConfigA(svc, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE,
+                SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, DISPLAY_NAME)) {
+            printf("Updating service display name failed: %lu\n", GetLastError());
+            goto done;
         }
     } else {
         printf("Service installed.\n");
 
-        /* Set description */
-        SERVICE_DESCRIPTIONA desc;
-        desc.lpDescription = "AppSandbox guest agent for host-guest communication via Hyper-V sockets.";
-        ChangeServiceConfig2A(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
-
-        /* Set recovery: restart on failure */
+        /* Set recovery: restart on failure. */
         SC_ACTION actions[3] = {
             { SC_ACTION_RESTART, 5000 },
             { SC_ACTION_RESTART, 10000 },
@@ -2971,24 +3107,30 @@ static int install_service(void)
         };
         SERVICE_FAILURE_ACTIONSA sfa = { 0 };
         sfa.dwResetPeriod = 86400;
-        sfa.cActions = 3;
+        sfa.cActions = ARRAYSIZE(actions);
         sfa.lpsaActions = actions;
         ChangeServiceConfig2A(svc, SERVICE_CONFIG_FAILURE_ACTIONS, &sfa);
     }
 
-    /* Start the service */
-    if (svc) {
-        if (StartServiceA(svc, 0, NULL))
-            printf("Service started.\n");
-        else if (GetLastError() == ERROR_SERVICE_ALREADY_RUNNING)
-            printf("Service already running.\n");
-        else
-            printf("StartService failed: %lu\n", GetLastError());
-        CloseServiceHandle(svc);
+    if (!ChangeServiceConfig2A(svc, SERVICE_CONFIG_DESCRIPTION, &desc)) {
+        printf("Updating service description failed: %lu\n", GetLastError());
+        goto done;
     }
 
+    if (StartServiceA(svc, 0, NULL))
+        printf("Service started.\n");
+    else if (GetLastError() == ERROR_SERVICE_ALREADY_RUNNING)
+        printf("Service already running.\n");
+    else {
+        printf("StartService failed: %lu\n", GetLastError());
+        goto done;
+    }
+    result = 0;
+
+done:
+    if (svc) CloseServiceHandle(svc);
     CloseServiceHandle(scm);
-    return 0;
+    return result;
 }
 
 static int remove_service(void)
@@ -3031,7 +3173,9 @@ int main(int argc, char *argv[])
             return install_service();
         if (strcmp(argv[1], "--remove") == 0)
             return remove_service();
-        printf("Usage: appsandbox-agent.exe [--install | --remove]\n");
+        if (strcmp(argv[1], "--apply-update") == 0 && argc > 2)
+            return guest_update_apply(argv[2]);
+        printf("Usage: appsandbox-agent.exe [--install | --remove | --apply-update <package id>]\n");
         return 1;
     }
 

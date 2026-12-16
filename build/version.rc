@@ -49,7 +49,11 @@ BEGIN
             VALUE "FileVersion",      ASB_STR(ASB_VERSION_STR)
             VALUE "InternalName",     ASB_STR(ASB_INTERNAL_NAME)
             VALUE "OriginalFilename", ASB_STR(ASB_ORIG_FILENAME)
+#ifdef ASB_GUEST_ADDON
+            VALUE "ProductName",      "AppSandbox Guest Add-on"
+#else
             VALUE "ProductName",      "App Sandbox"
+#endif
             VALUE "ProductVersion",   ASB_STR(ASB_VERSION_STR)
         END
     END

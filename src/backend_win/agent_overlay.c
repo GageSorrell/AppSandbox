@@ -9,7 +9,7 @@
 #include "agent_overlay.h"
 #include "headless_vm.h"
 #include "dcomp_c.h"
-#include "webview2_bridge.h"
+#include "ui_json.h"
 #include "ui.h"
 #include "../../tools/transport/asb_automation.h"
 
@@ -23,11 +23,12 @@ struct AgentOverlay {
     BOOL fullscreen,pinned;
     int layout_revision;
     int fullscreen_zone;
+    BOOL native_windowed;
     BOOL closed,ready,hovered,waiting,finished;
     int state,x,y;
     UINT frame_width,frame_height;
     double dpi;
-    RECT bounds,menu_bounds,exit_bounds,options_bounds,button_bounds;
+    RECT bounds,menu_bounds,exit_bounds,button_bounds;
     wchar_t context_json[4096];
     ULONGLONG context_check;
     ULONGLONG pointer_next;
@@ -62,7 +63,8 @@ static BOOL active(const AgentOverlay *s)
 
 static BOOL menu_visible(const AgentOverlay *s)
 {
-    return !s->closed && s->ready && !s->finished && (active(s) || s->waiting);
+    return !s->closed && s->ready && (!s->native_windowed || s->fullscreen) &&
+        !s->finished && (active(s) || s->waiting);
 }
 
 static void overlay_error(AgentOverlay *s,const wchar_t *step,HRESULT hr)
@@ -167,7 +169,7 @@ static void resize(AgentOverlay *s)
     if (s->closed || !s->render) return;
     ++s->layout_revision;
     s->fullscreen_zone=0;
-    SetRectEmpty(&s->menu_bounds);SetRectEmpty(&s->exit_bounds);SetRectEmpty(&s->options_bounds);SetRectEmpty(&s->button_bounds);
+    SetRectEmpty(&s->menu_bounds);SetRectEmpty(&s->exit_bounds);SetRectEmpty(&s->button_bounds);
     GetClientRect(s->render,&s->bounds);
     s->dpi=fmax(1.0,GetDpiForWindow(s->render)/96.0);
     if (s->controller) {
@@ -246,11 +248,10 @@ static void layout(AgentOverlay *s,const wchar_t *json)
     int revision;
     if (!json_get_int(json,L"layoutRevision",&revision) || revision!=s->layout_revision) return;
     layout_rect(s,json,L"x",L"y",L"width",L"height",&s->menu_bounds);
-    SetRectEmpty(&s->exit_bounds);SetRectEmpty(&s->options_bounds);SetRectEmpty(&s->button_bounds);
+    SetRectEmpty(&s->exit_bounds);SetRectEmpty(&s->button_bounds);
     if (s->fullscreen) {
         layout_rect(s,json,L"fx",L"fy",L"fw",L"fh",&s->exit_bounds);
         layout_rect(s,json,L"bx",L"by",L"bw",L"bh",&s->button_bounds);
-        layout_rect(s,json,L"ox",L"oy",L"ow",L"oh",&s->options_bounds);
     }
 }
 
@@ -266,22 +267,12 @@ static HRESULT STDMETHODCALLTYPE message_invoke(ICoreWebView2WebMessageReceivedE
     else if (!wcscmp(text,L"exit_fullscreen") && s->fullscreen && !IsRectEmpty(&s->exit_bounds))
         PostMessageW(s->notify,s->fullscreen_message,FALSE,0);
     else if (s->fullscreen && !IsRectEmpty(&s->button_bounds) && !wcscmp(text,L"viewer_options"))
-        PostMessageW(s->notify,s->options_message,AGENT_VIEWER_OPTIONS_QUERY,0);
-    else if (s->fullscreen && !IsRectEmpty(&s->options_bounds) && !wcsncmp(text,L"viewer_option:",14) &&
-        text[14]>=L'0' && text[14]<=L'0'+AGENT_VIEWER_OPTION_PIN && !text[15])
-        PostMessageW(s->notify,s->options_message,text[14]-L'0',0);
-    else if (!wcscmp(text,L"take_control") && active(s)) {
-        s->state=ASB_CONTROL_USER;
-        s->waiting=TRUE;
-        update(s);
+        PostMessageW(s->notify,s->options_message,0,0);   /* native Power/View menu (kco.2) */
+    else if (!wcscmp(text,L"take_control") && menu_visible(s) && active(s)) {
         PostMessageW(s->notify,s->take_message,ASB_INPUT_USER_REVOKE,s->work_id);
-    } else if (!wcscmp(text,L"return_control") && menu_visible(s) && s->waiting) {
+    } else if (!wcscmp(text,L"return_control") && menu_visible(s) && s->waiting && !active(s)) {
         PostMessageW(s->notify,s->take_message,ASB_INPUT_USER_GRANT,s->work_id);
-    } else if (!wcscmp(text,L"stop_agent") && menu_visible(s)) {
-        s->state=ASB_CONTROL_USER;
-        s->finished=TRUE;
-        s->waiting=FALSE;
-        update(s);
+    } else if (!wcscmp(text,L"stop_agent") && menu_visible(s) && !active(s)) {
         PostMessageW(s->notify,s->take_message,ASB_INPUT_USER_CANCEL,s->work_id);
     } else if (!wcsncmp(text,L"layout:",7)) layout(s,text+7);
     CoTaskMemFree(text);
@@ -484,20 +475,27 @@ void agent_overlay_resize(AgentOverlay *s)
 BOOL agent_overlay_hit_test(AgentOverlay *s,POINT point)
 {
     return s && !s->closed && s->ready && ((menu_visible(s) && PtInRect(&s->menu_bounds,point)) ||
-        (s->fullscreen && (PtInRect(&s->exit_bounds,point) || PtInRect(&s->button_bounds,point) || PtInRect(&s->options_bounds,point))));
+        (s->fullscreen && (PtInRect(&s->exit_bounds,point) || PtInRect(&s->button_bounds,point))));
 }
 
-void agent_overlay_viewer_options(AgentOverlay *s,UINT enabled,UINT checked)
+BOOL agent_overlay_options_anchor(AgentOverlay *s,RECT *screen)
 {
-    wchar_t json[100];
-    if (!agent_overlay_is_ready(s)) return;
-    swprintf_s(json,ARRAYSIZE(json),L"{\"type\":\"viewer_options\",\"enabled\":%u,\"checked\":%u}",enabled,checked);
-    s->webview->lpVtbl->PostWebMessageAsJson(s->webview,json);
+    if (!s || s->closed || !s->fullscreen || !s->render || !screen || IsRectEmpty(&s->button_bounds)) return FALSE;
+    *screen=s->button_bounds;
+    MapWindowPoints(s->render,NULL,(POINT*)screen,2);
+    return TRUE;
 }
 
 BOOL agent_overlay_is_ready(AgentOverlay *s)
 {
     return s && s->ready && !s->closed;
+}
+
+void agent_overlay_set_native_windowed(AgentOverlay *s, BOOL enabled)
+{
+    if (!s) return;
+    s->native_windowed = enabled;
+    update(s);
 }
 
 void agent_overlay_set_pinned(AgentOverlay *s,BOOL pinned)
@@ -515,8 +513,7 @@ void agent_overlay_set_fullscreen(AgentOverlay *s,BOOL enabled)
     agent_overlay_cancel_input(s);
     ++s->layout_revision;
     s->fullscreen=enabled;s->fullscreen_zone=0;
-    SetRectEmpty(&s->exit_bounds);
-    SetRectEmpty(&s->options_bounds);SetRectEmpty(&s->button_bounds);
+    SetRectEmpty(&s->exit_bounds);SetRectEmpty(&s->button_bounds);
     update(s);
 }
 
@@ -526,7 +523,7 @@ static void fullscreen_pointer(AgentOverlay *s,POINT point,BOOL pressed)
     wchar_t json[80];
     if (!s->fullscreen || !s->ready || s->closed) return;
     if (!pressed && GetForegroundWindow()==s->notify) {
-        if (PtInRect(&s->exit_bounds,point) || PtInRect(&s->button_bounds,point) || PtInRect(&s->options_bounds,point)) zone=1;
+        if (PtInRect(&s->exit_bounds,point) || PtInRect(&s->button_bounds,point)) zone=1;
         else if (point.x>=s->bounds.right*0.35 && point.x<s->bounds.right*0.65 && point.y>=0 && point.y<60*s->dpi)
             zone=point.y<=s->dpi?2:1;
     }
@@ -613,7 +610,7 @@ void agent_overlay_cancel_input(AgentOverlay *s)
     if (!s) return;
     wchar_t json[128];
     ++s->layout_revision;
-    SetRectEmpty(&s->menu_bounds);SetRectEmpty(&s->exit_bounds);SetRectEmpty(&s->options_bounds);SetRectEmpty(&s->button_bounds);
+    SetRectEmpty(&s->menu_bounds);SetRectEmpty(&s->exit_bounds);SetRectEmpty(&s->button_bounds);
     s->fullscreen_zone=0;
     POINT outside={-1,-1};fullscreen_pointer(s,outside,FALSE);
     leave(s);

@@ -309,7 +309,8 @@ static void handleEditVm(NSDictionary *msg) {
     AsbVmMac *vm = asb_mac_vm_find_by_id(vm_id);
     if (!vm) {
         sendAlert(@"VM configuration could not be updated.");
-    } else if (vm->running || (!vm->disk_built && vm->install_progress >= 0)) {
+    } else if (![field isEqualToString:@"showDesktopInfo"] &&
+               (vm->running || (!vm->disk_built && vm->install_progress >= 0))) {
         sendAlert(@"VM settings can only be changed when the VM is stopped and its disk build has finished.");
     } else {
         int rc = asb_mac_vm_edit(vm_id, [field UTF8String], [value UTF8String]);

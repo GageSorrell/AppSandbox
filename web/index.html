@@ -265,6 +265,17 @@
                 </div>
                 </div>
             </div>
+            <div id="edit-desktop-info-settings" hidden>
+                <label title="Sends the VM name, GPU-PV status and assigned GPU model, host operating system name, version, edition where available and native architecture, allotted memory, virtual disk footprint on the host and capacity, and VM uptime to the Windows guest."><input type="checkbox" id="edit-show-desktop-info"> Show VM information on the guest desktop</label>
+            </div>
+            <div id="edit-remote-windows-settings" hidden role="group" aria-labelledby="edit-remote-windows-title">
+                <h4 id="edit-remote-windows-title">Guest windows on the host</h4>
+                <div class="remote-windows-options">
+                    <label title="Show a badge in the host's accent color on the taskbar buttons of guest windows"><input type="checkbox" id="edit-taskbar-badge" aria-controls="edit-taskbar-badge-grayscale"> Badge taskbar buttons</label>
+                    <label title="Draw the taskbar badge in grays instead of the host's accent color"><input type="checkbox" id="edit-taskbar-badge-grayscale"> Grayscale badge</label>
+                    <label title="Ask Windows to round the corners of host windows that show guest windows, even when a host tool makes every window square"><input type="checkbox" id="edit-round-remote-window-corners"> Round window corners</label>
+                </div>
+            </div>
             <span id="edit-vm-warn" class="field-warn" aria-live="polite"></span>
         </div>
         <div class="modal-buttons">

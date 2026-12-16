@@ -52,6 +52,7 @@ typedef NS_ENUM(int, QemuStorageController) {
 @property (nonatomic, copy, readonly)   NSString *name;
 @property (nonatomic, assign, readonly) QemuVmState state;
 @property (nonatomic, assign, readonly) BOOL exitedCleanly;
+@property (nonatomic, assign, readonly) uint64_t runStartMs;
 
 /* The shared-memory transport, available once the VM is Running. The core hands this to
  * VmAgentMac / VmSshProxyMac / VmClipboardMac (the ivshmem path). nil before start / after stop. */

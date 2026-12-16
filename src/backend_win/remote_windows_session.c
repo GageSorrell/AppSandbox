@@ -285,6 +285,7 @@ static void handle_hello(AsbRwSession *s, const AsbRwHello *remote)
          remote->capabilities, asb_rw_error_name(s->negotiated.error), s->phase == ASB_RW_SESSION_READY ? "on" : "off",
          missing);
     if (usable) send_tx(s, ASB_RW_INVENTORY_REQUEST);
+    if (usable && s->ops.corner_style) asb_rw_session_set_corners(s, s->ops.corner_style);
     changed(s);
 }
 
@@ -594,6 +595,15 @@ AsbRwSession *asb_rw_session_create(const AsbRwSessionOps *ops)
     asb_rw_hello_init(&s->tx.hello, ASB_RW_ROLE_HOST, ASB_RW_HOST_CAPS | s->ops.file_caps, ASB_RW_HOST_VERSION, 0, 0);
     send_tx(s, ASB_RW_HELLO);
     return s;
+}
+
+void asb_rw_session_set_corners(AsbRwSession *s, uint32_t style)
+{
+    if (style > ASB_RW_CORNERS_SQUARE) return;
+    s->ops.corner_style = style;
+    if (s->phase == ASB_RW_SESSION_HELLO || !(s->negotiated.capabilities & ASB_RW_CAP_CORNERS)) return;
+    s->tx.corners.style = style;
+    send_tx(s, ASB_RW_CORNER_STYLE);
 }
 
 void asb_rw_session_destroy(AsbRwSession *s)

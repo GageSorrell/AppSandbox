@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include "ui.h"
 #include "headless.h"
+#include "winui_host.h"
 #include "../backend_win/gpu_broker.h"
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine, int nCmdShow)
@@ -10,23 +11,33 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
     HWND hwnd;
     MSG msg;
     int broker_result;
+    int message_result;
+    HRESULT apartment;
 
     if (asb_gpu_broker_dispatch(&broker_result)) return broker_result;
 
     (void)hPrevInstance;
-    (void)pCmdLine;
-
     /* Per-monitor DPI awareness (Windows 10 1703+) */
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-    /* Initialize OLE/COM (required for WebView2) */
-    OleInitialize(NULL);
+    /* Initialize OLE/COM for the UI STA */
+    apartment = OleInitialize(NULL);
 
     /* Headless daemon mode: appsandbox.exe --headless
        (normal launches pass no args, so the GUI path below is unaffected). */
     if (pCmdLine && wcsstr(pCmdLine, L"-headless")) {
         int rc = run_headless(hInstance, pCmdLine);
-        OleUninitialize();
+        if (SUCCEEDED(apartment)) OleUninitialize();
+        return rc;
+    }
+
+    if (pCmdLine && wcscmp(pCmdLine, L"--winui-smoke-test") == 0) {
+        int rc = 1;
+        if (SUCCEEDED(apartment) && SUCCEEDED(asb_winui_thread_start())) {
+            rc = asb_winui_smoke_test(hInstance, nCmdShow);
+            asb_winui_thread_stop();
+        }
+        if (SUCCEEDED(apartment)) OleUninitialize();
         return rc;
     }
 
@@ -44,25 +55,39 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
                 L"AppSandbox is already running (either the app window or the "
                 L"headless service). Only one can run at a time.",
                 L"App Sandbox", MB_ICONINFORMATION | MB_OK);
-            OleUninitialize();
+            CloseHandle(inst_mutex);
+            if (SUCCEEDED(apartment)) OleUninitialize();
             return 0;
         }
     }
 
-    /* Create main window */
+    HRESULT winui = SUCCEEDED(apartment) ? asb_winui_thread_start() : apartment;
+    if (FAILED(winui)) {
+        wchar_t message[160];
+        swprintf_s(message, ARRAYSIZE(message),
+            L"The Windows UI runtime could not start (0x%08lX).", (unsigned long)winui);
+        MessageBoxW(NULL, message, L"App Sandbox", MB_ICONERROR);
+        if (SUCCEEDED(apartment)) OleUninitialize();
+        return 1;
+    }
+
     hwnd = ui_create_main_window(hInstance, nCmdShow);
     if (!hwnd) {
         MessageBoxW(NULL, L"Failed to create main window.", L"App Sandbox", MB_ICONERROR);
-        OleUninitialize();
+        asb_winui_thread_stop();
+        if (SUCCEEDED(apartment)) OleUninitialize();
         return 1;
     }
 
     /* Message loop */
-    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+    while ((message_result = GetMessageW(&msg, NULL, 0, 0)) > 0) {
+        if (asb_winui_pretranslate(&msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
-    OleUninitialize();
-    return (int)msg.wParam;
+    if (message_result < 0 && IsWindow(hwnd)) DestroyWindow(hwnd);
+    asb_winui_thread_stop();
+    if (SUCCEEDED(apartment)) OleUninitialize();
+    return message_result < 0 ? 1 : (int)msg.wParam;
 }

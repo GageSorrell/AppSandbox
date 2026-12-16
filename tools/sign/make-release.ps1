@@ -46,6 +46,7 @@ $env:ASB_SKIP_PACKAGE_PROJECT = '1'
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $sln  = Join-Path $repo 'AppSandbox.sln'
+. (Join-Path $repo 'tools\WinUIRuntimeFiles.ps1')
 # Output dir matches the .vcxproj OutDir convention: x64 -> bin\Release,
 # ARM64 -> bin\Release-ARM64.
 $binLeaf = if ($Platform -eq 'ARM64') { "$Configuration-ARM64" } else { $Configuration }
@@ -249,7 +250,7 @@ Write-Host "Release version: $Version  (DriverVer $($asb.Full), source: Director
 if (-not $NoBuild) {
     $msbuild = Find-MSBuild
     Write-Host "Building $Configuration|$Platform ..."
-    & $msbuild $sln /t:Build /p:Configuration=$Configuration /p:Platform=$Platform /m /v:minimal /nologo
+    & $msbuild $sln /restore /t:Build /p:Configuration=$Configuration /p:Platform=$Platform /m /v:minimal /nologo
     if ($LASTEXITCODE -ne 0) { throw "Build failed (exit $LASTEXITCODE)." }
 } else {
     Write-Host "-NoBuild: packaging existing $bin"
@@ -282,8 +283,11 @@ $signtool = Find-SignTool
 # is left as Microsoft shipped it.
 # WebView2Loader.dll and devcon.exe are Microsoft's binaries - never re-sign them with our cert.
 $msBinaries = @('WebView2Loader.dll', 'devcon.exe')
+$winuiRuntime = @(Get-AppSandboxWinUIRuntimeFiles $bin)
+$winuiSources = @($winuiRuntime.Source)
 $toSign = @(Get-ChildItem $bin -Recurse -Include *.exe, *.dll, *.sys | Where-Object {
     ($_.Name -notin $msBinaries) -and
+    ($_.FullName -notin $winuiSources) -and
     ($_.FullName -notmatch '\\(drivers-signed|_attest|_package)\\') -and
     (-not $_.FullName.StartsWith("$bin\cuda\", [StringComparison]::OrdinalIgnoreCase)) -and
     (-not (Test-OurEvSigned $_.FullName $ev.Thumbprint))
@@ -361,14 +365,16 @@ New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
 # Explicit allowlist (not "copy everything minus excludes"): the root holds ONLY the host app +
 # its direct deps; the guest binaries ship under resources\, the signed drivers under drivers\,
-# the web UI under web\.
-$rootBins = @('AppSandbox.exe', 'appsandbox_core.dll', 'iso-patch.exe', 'WebView2Loader.dll')
+# the web UI under web\. AppSandboxDrag.exe (the Remote Windows drag broker) must sit beside
+# AppSandbox.exe: the host starts it from its own directory (remote_windows_host.c).
+$rootBins = @('AppSandbox.exe', 'appsandbox_core.dll', 'AppSandboxDrag.exe', 'iso-patch.exe', 'WebView2Loader.dll')
 if ($Platform -eq 'x64') { $rootBins += 'appsandbox-cuda-updater.exe' }
 foreach ($b in $rootBins) {
     $src = Join-Path $bin $b
     if (-not (Test-Path $src)) { throw "Missing required root binary $b under $bin." }
     Copy-Item $src (Join-Path $stage $b) -Force
 }
+Copy-AppSandboxWinUIRuntimeFiles $winuiRuntime $stage
 
 # The drivers\, resources\ and web\ subfolders are shipped whole, minus symbols/intermediates
 # and the test .cer (the drivers are MS-signed; devcon.exe is Microsoft's and stays).
@@ -401,11 +407,13 @@ foreach ($sub in @('examples', 'tests')) {
 # Tripwire: the signed drivers come from the deposit (not the build) - fail loudly if any
 # expected artifact is missing rather than shipping a partial zip.
 $required = @(
-    'AppSandbox.exe', 'appsandbox_core.dll', 'iso-patch.exe', 'WebView2Loader.dll',
+    'AppSandbox.exe', 'appsandbox_core.dll', 'AppSandboxDrag.exe', 'iso-patch.exe', 'WebView2Loader.dll',
     'drivers\AppSandboxVDD.dll', 'drivers\AppSandboxVDD.inf', 'drivers\AppSandboxVDD.cat',
     'drivers\AppSandboxVAD.sys', 'drivers\AppSandboxVAD.inf', 'drivers\AppSandboxVAD.cat',
     'drivers\AppSandboxSHM.sys', 'drivers\AppSandboxSHM.inf', 'drivers\AppSandboxSHM.cat',
     'drivers\devcon.exe', 'resources', 'web',
+    'resources\appsandbox-agent.exe', 'resources\appsandbox-remote-windows.exe',
+    'resources\appsandbox-desktop-renderer.dll',
     'headless-api\asb.py', 'headless-api\README.md', 'headless-api\examples', 'headless-api\tests'
 )
 if ($Platform -eq 'x64') {

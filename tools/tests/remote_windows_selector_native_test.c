@@ -182,7 +182,7 @@ static void test_flyout(int theme, const wchar_t *shot)
     /* placement: above the bottom taskbar, inside the work area */
     RECT wr;
     GetWindowRect(info.hwnd, &wr);
-    int gap = MulDiv(12, (int)info.dpi, 96);
+    int gap = MulDiv(6, (int)info.dpi, 96);
     CHECK_EQ(wr.bottom, work.bottom - gap);
     CHECK(wr.left >= work.left && wr.right <= work.right - gap + 1);
     /* theme */
@@ -354,7 +354,7 @@ static void test_dpi_scroll_edges(void)
     CHECK(GetWindowLongW(info.list, GWL_STYLE) & WS_VSCROLL);
     key(info.list, VK_END);
     CHECK_EQ(ListView_GetTopIndex(info.list), 12);
-    int gap = MulDiv(12, 144, 96);
+    int gap = MulDiv(6, 144, 96);
     CHECK_EQ(wr.top, work.top + gap);                           /* top taskbar */
     save_shot(info.hwnd, L"flyout-150-scroll");
     /* Left/right of the primary work area may be another monitor: the flyout must then lie on
@@ -369,7 +369,7 @@ static void test_dpi_scroll_edges(void)
         asb_rw_flyout_show(f, &sides[k]);
         pump(20);
         GetWindowRect(info.hwnd, &wr);
-        int g = MulDiv(12, (int)GetDpiForWindow(info.hwnd), 96);
+        int g = MulDiv(6, (int)GetDpiForWindow(info.hwnd), 96);
         CHECK(wr.left >= mi.rcWork.left + g - 1 && wr.right <= mi.rcWork.right - g + 1 && wr.top >= mi.rcWork.top &&
               wr.bottom <= mi.rcWork.bottom);
         if (EqualRect(&mi.rcWork, &work)) CHECK_EQ(k ? wr.right : wr.left, k ? work.right - gap : work.left + gap);

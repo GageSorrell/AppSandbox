@@ -33,6 +33,12 @@
     </ResourceCompile>
   </ItemDefinitionGroup>
 
+  <ItemDefinitionGroup Condition="'$(AsbGuestAddon)' == 'true'">
+    <ResourceCompile>
+      <PreprocessorDefinitions>ASB_GUEST_ADDON;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ResourceCompile>
+  </ItemDefinitionGroup>
+
   <!-- Make the version string available to C/C++ sources from the same single source, for
        code that reports it at runtime (e.g. the headless API's /version response). Passed
        UNQUOTED and stringized in the source, mirroring the version.rc injection above. -->

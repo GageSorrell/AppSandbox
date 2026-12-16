@@ -3,11 +3,12 @@
 
 typedef struct AgentOverlay AgentOverlay;
 
-/* Wire IDs 0..4 retain their existing viewer command meanings. */
-enum { AGENT_VIEWER_OPTION_PIN = 5, AGENT_VIEWER_OPTIONS_QUERY = 6 };
-
+/* options_message is posted to notify (wParam 0) when the fullscreen strip's Viewer options button is
+   pressed; the host opens its native Power/View menu at agent_overlay_options_anchor (kco.2). */
 AgentOverlay *agent_overlay_create(HWND render, HWND notify, UINT take_control_message, UINT fullscreen_message, UINT options_message, UINT64 vm_id);
-void agent_overlay_viewer_options(AgentOverlay *overlay, UINT enabled, UINT checked);
+/* Screen rectangle of the visible Viewer options button; FALSE when it is not shown. */
+BOOL agent_overlay_options_anchor(AgentOverlay *overlay, RECT *screen);
+void agent_overlay_set_native_windowed(AgentOverlay *overlay, BOOL enabled);
 void agent_overlay_set_pinned(AgentOverlay *overlay, BOOL pinned);
 void agent_overlay_set_fullscreen(AgentOverlay *overlay, BOOL enabled);
 BOOL agent_overlay_is_ready(AgentOverlay *overlay);

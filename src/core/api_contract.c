@@ -296,6 +296,8 @@ static const Field fields[]={
     {L"closeStdin",API_JSON_TRUE,0},
     {L"automaticallyDisableExtraDisplays",API_JSON_TRUE,0},
     {L"fullscreen",API_JSON_TRUE,0},
+    {L"taskbarBadge",API_JSON_TRUE,0},{L"taskbarBadgeGrayscale",API_JSON_TRUE,0},
+    {L"showDesktopInfo",API_JSON_TRUE,0},
     {L"name",API_JSON_STRING,255},{L"osType",API_JSON_STRING,31},
     {L"imagePath",API_JSON_STRING,259},{L"diskDirectory",API_JSON_STRING,259},
     {L"templateName",API_JSON_STRING,255},{L"templateId",API_JSON_STRING,25},
@@ -421,10 +423,10 @@ const char *asb_api_capabilities_json(int windows_host)
 {
     return windows_host?
         "{\"snapshots\":true,\"templates\":true,\"screenshots\":true,\"input\":true,\"sshSessions\":true,\"gpuSelection\":true,"
-        "\"guestOs\":[\"windows11\",\"ubuntu2604lts\"],\"guestOsNames\":{\"windows11\":\"Windows 11\",\"ubuntu2604lts\":\"Ubuntu 26.04 LTS\"},"
+        "\"taskbarBadge\":true,\"guestUpdate\":true,\"guestOs\":[\"windows11\",\"ubuntu2604lts\"],\"guestOsNames\":{\"windows11\":\"Windows 11\",\"ubuntu2604lts\":\"Ubuntu 26.04 LTS\"},"
         "\"templateGuestOs\":[\"windows11\"],\"networkModes\":[0,1,2,3]}":
         "{\"snapshots\":false,\"templates\":true,\"screenshots\":true,\"input\":true,\"sshSessions\":true,\"gpuSelection\":false,"
-        "\"guestOs\":[\"windows11\",\"macos27\"],\"guestOsNames\":{\"windows11\":\"Windows 11\",\"macos27\":\"macOS 27\"},"
+        "\"taskbarBadge\":false,\"guestUpdate\":false,\"guestOs\":[\"windows11\",\"macos27\"],\"guestOsNames\":{\"windows11\":\"Windows 11\",\"macos27\":\"macOS 27\"},"
         "\"templateGuestOs\":[\"windows11\",\"macos27\"],\"networkModes\":[1]}";
 }
 
@@ -443,5 +445,5 @@ const char *asb_api_vm_fields_json(void)
     return "[\"id\",\"name\",\"osType\",\"osName\",\"diskDirectory\",\"state\",\"running\","
         "\"agentOnline\",\"installComplete\",\"building\",\"progress\",\"sshState\","
         "\"sshPort\",\"ramMb\",\"hddGb\",\"cpuCores\",\"gpuMode\",\"networkMode\","
-        "\"displayOpen\",\"gpuId\",\"gpuName\"]";
+        "\"displayOpen\",\"gpuId\",\"gpuName\",\"taskbarBadge\",\"taskbarBadgeGrayscale\",\"showDesktopInfo\",\"guestUpdate\"]";
 }

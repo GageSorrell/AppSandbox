@@ -21,7 +21,7 @@
  * (no VDD on the host), so parked sources stay on a real monitor (menus position as on a guest).
  *
  * Checked natively: two roots shared at once; shell entries (unowned, APPWINDOW, visible, guest
- * title + icon, per-application AUMID); no host caption (client = visible frame, guest pixels at
+ * title + icon, per-application AUMID, taskbar badge overlay set); no host caption (client = visible frame, guest pixels at
  * the client origin, guest title band at the top for custom chrome); guest hit testing (custom
  * caption/buttons/top edge, standard caption and maximize button for Snap Layouts); acknowledged
  * resize including the application's minimum; host maximize/restore (source sized, never
@@ -489,6 +489,11 @@ static BOOL c_proxy_drawn(void *a)
     return find_proxy(w->id, &info) && info.presented > w->min_presented && info.content_w > 0;
 }
 static BOOL c_proxy_gone(void *a) { return !find_proxy(*(uint64_t *)a, NULL); }
+static BOOL c_badged(void *a)
+{
+    AsbRwProxyInfo info;
+    return find_proxy(*(uint64_t *)a, &info) && info.badged;
+}
 typedef struct SizeWait { HWND src, proxy; int w, h; } SizeWait;
 static BOOL c_source_size(void *a)
 {
@@ -638,6 +643,7 @@ int main(int argc, char **argv)
     mc.local_frames = 1;
     mc.no_activate = 1;
     mc.group = L"NativeTest";
+    mc.taskbar_badge = 1;
     g_mgr = asb_rw_manager_start(&mc);
     CHECK(g_mgr != NULL);
     if (!g_mgr) return 3;
@@ -679,6 +685,7 @@ int main(int argc, char **argv)
         CHECK(!wcscmp(title, k ? L"eh6.6 custom" : L"eh6.6 standard"));
         CHECK(wait_for(c_icon, p, 4000));
         CHECK(proxy_aumid_ok(p));
+        CHECK(wait_for(c_badged, k ? &id_custom : &id_std, 4000));   /* taskbar overlay on the button */
         /* sources disappeared from the guest shell (owned by the helper, no APPWINDOW) */
         HWND src = k ? g_src_custom : g_src_std;
         CHECK(GetWindow(src, GW_OWNER) == g_owner);

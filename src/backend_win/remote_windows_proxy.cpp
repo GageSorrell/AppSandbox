@@ -31,6 +31,7 @@
 #include <map>
 #include <vector>
 
+#include "remote_windows_badge.h"
 #include "remote_windows_frames_host.h"
 #include "remote_windows_session.h"
 extern "C" {
@@ -76,10 +77,13 @@ enum : UINT {
     WM_RW_RESTORE_ALL,
     WM_RW_STOP,
     WM_RW_INPUT_CHANGED,                /* eh6.7: the VM's input arbitration changed */
+    WM_RW_CORNERS,                      /* wParam ASB_RW_CORNERS_* */
 };
 
 const UINT_PTR kTickTimer = 1;
 const UINT kTickMs = 50;
+const UINT_PTR kBadgeTimer = 2;         /* coalesces theme/DPI broadcasts into one badge redraw */
+const UINT kBadgeDelayMs = 250;
 const DWORD kConnectTimeoutMs = 3000;
 
 struct Blob { size_t len; uint8_t data[1]; };
@@ -119,6 +123,7 @@ struct Proxy {
     AsbRwRect guest_root = {};          /* SURFACES.root_rect */
     HICON icon = nullptr;
     bool aumid = false;
+    bool badged = false;                /* taskbar overlay set on root.hwnd */
 };
 
 struct Insets { int left, right, bottom, top_max; };
@@ -167,6 +172,16 @@ struct AsbRwManager {
     /* eh6.9 drag and drop: the medium-integrity broker finds our windows by this cookie */
     uint64_t drag_cookie = 0;
     bool drag_ok = false;               /* config.drag_start succeeded: file capabilities offered */
+
+    uint32_t corner_style = 0;          /* ASB_RW_CORNERS_* (UI thread; starts as config.corner_style) */
+
+    /* taskbar badge (UI thread) */
+    UINT taskbar_created = 0;           /* registered "TaskbarButtonCreated" */
+    ComPtr<ITaskbarList3> taskbar;
+    HWND taskbar_tray = nullptr;        /* Shell_TrayWnd the taskbar object was made for */
+    HICON badge = nullptr;
+    uint32_t badge_size = 0;
+    AsbRwBadgeColors badge_colors = {};
 };
 
 namespace {
@@ -598,6 +613,73 @@ void set_aumid(AsbRwManager *m, Proxy *p, const uint16_t *app, uint32_t app_len,
     store->Commit();
 }
 
+/* ================================ taskbar badge =========================== */
+
+/* Draws the badge for the current accent and taskbar DPI; true when it changed. */
+bool update_badge(AsbRwManager *m)
+{
+    if (!m->config.taskbar_badge) return false;
+    AsbRwBadgeColors colors;
+    asb_rw_badge_colors(asb_rw_badge_accent(), m->config.badge_grayscale != 0, &colors);
+    uint32_t size = asb_rw_badge_size();
+    if (m->badge && size == m->badge_size && colors.background == m->badge_colors.background &&
+        colors.foreground == m->badge_colors.foreground)
+        return false;
+    HICON icon = asb_rw_badge_icon(size, &colors);
+    if (!icon) { mlog(m, "manager: taskbar badge could not be drawn"); return false; }
+    if (m->badge) DestroyIcon(m->badge);   /* the taskbar keeps its own copy */
+    m->badge = icon;
+    m->badge_size = size;
+    m->badge_colors = colors;
+    mlog(m, "manager: taskbar badge #%06X on #%06X, %u px", colors.foreground, colors.background, size);
+    return true;
+}
+
+bool ensure_taskbar(AsbRwManager *m)
+{
+    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (m->taskbar && tray == m->taskbar_tray) return true;
+    m->taskbar.Reset();   /* first use, or Explorer restarted */
+    m->taskbar_tray = tray;
+    ComPtr<ITaskbarList3> taskbar;
+    HRESULT hr = CoCreateInstance(CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&taskbar));
+    if (SUCCEEDED(hr)) hr = taskbar->HrInit();
+    if (FAILED(hr)) { mlog(m, "manager: taskbar unavailable (0x%08lX)", (unsigned long)hr); return false; }
+    m->taskbar = taskbar;
+    return true;
+}
+
+/* Sets the badge on the root's taskbar button. Before the button exists this fails quietly; the
+   proxy's TaskbarButtonCreated sets it again. */
+void apply_badge(AsbRwManager *m, Proxy *p)
+{
+    if (!m->config.taskbar_badge || !p->root.hwnd) return;
+    if (!m->badge) update_badge(m);
+    if (!m->badge || !ensure_taskbar(m)) return;
+    wchar_t text[128];
+    swprintf_s(text, ARRAYSIZE(text), L"Window from %s",
+               m->config.group && m->config.group[0] ? m->config.group : L"the guest");
+    p->badged = SUCCEEDED(m->taskbar->SetOverlayIcon(p->root.hwnd, m->badge, text));
+}
+
+void schedule_badge_refresh(AsbRwManager *m)
+{
+    if (m->config.taskbar_badge && m->hwnd) SetTimer(m->hwnd, kBadgeTimer, kBadgeDelayMs, nullptr);
+}
+
+void refresh_badges(AsbRwManager *m)
+{
+    if (!update_badge(m)) return;
+    for (auto &it : m->proxies) apply_badge(m, it.second);
+}
+
+void release_badge(AsbRwManager *m)
+{
+    m->taskbar.Reset();
+    if (m->badge) DestroyIcon(m->badge);
+    m->badge = nullptr;
+}
+
 /* ================================ input (eh6.7) =========================== */
 
 AsbRwSession *input_session(AsbRwManager *m)
@@ -756,7 +838,14 @@ void report_size(AsbRwManager *m, SurfaceWin *w)
 
 LRESULT framed_proc(AsbRwManager *m, SurfaceWin *w, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (m->taskbar_created && msg == m->taskbar_created) {
+        if (w->kind == ASB_RW_SURFACE_ROOT) apply_badge(m, w->proxy);
+        return 0;
+    }
     switch (msg) {
+    case WM_SETTINGCHANGE: case WM_DWMCOLORIZATIONCOLORCHANGED: case WM_THEMECHANGED: case WM_DISPLAYCHANGE:
+        if (w->kind == ASB_RW_SURFACE_ROOT) schedule_badge_refresh(m);   /* accent, theme or taskbar DPI */
+        break;
     case WM_ACTIVATE:
         on_activate(m, w, LOWORD(wp) != WA_INACTIVE, (HWND)lp);
         break;
@@ -855,6 +944,7 @@ LRESULT framed_proc(AsbRwManager *m, SurfaceWin *w, HWND hwnd, UINT msg, WPARAM 
     case WM_DPICHANGED: {
         /* Keep 1:1 guest pixels: same client size, new frame insets at the suggested place. */
         RECT *suggested = (RECT *)lp, rc;
+        if (w->kind == ASB_RW_SURFACE_ROOT) schedule_badge_refresh(m);
         GetClientRect(hwnd, &rc);
         Insets in = insets_of(hwnd);
         w->programmatic = true;
@@ -978,10 +1068,20 @@ HWND create_framed(AsbRwManager *m, SurfaceWin *w, HWND owner, const RECT &clien
     if (!hwnd) return nullptr;
     SetPropW(hwnd, L"AsbRwManager", m);
     tag_drag(m, w, hwnd);
+    if (!owner && m->taskbar_created)   /* Explorer runs at medium integrity; the app may be elevated */
+        ChangeWindowMessageFilterEx(hwnd, m->taskbar_created, MSGFLT_ALLOW, nullptr);
     BOOL dark = FALSE;
     DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
     COLORREF no_border = DWMWA_COLOR_NONE;   /* the guest frame brings its own border */
     DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &no_border, sizeof(no_border));
+    if (m->config.corner_style == ASB_RW_CORNERS_ROUND) {
+        /* VM setting: clip to DWM's rounded frame like the guest's own Windows 11 window, even
+           when a host tool has made square corners the default (DWM still squares maximized
+           and snapped windows, as the guest does). */
+        DWM_WINDOW_CORNER_PREFERENCE corner = DWMWCP_ROUND;
+        HRESULT hr = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+        if (FAILED(hr)) mlog(m, "proxy: rounded corners unavailable (0x%08lx)", (unsigned long)hr);
+    }
     MARGINS margins = { 0, 0, 1, 0 };   /* keeps the top shadow/border with no host caption */
     DwmExtendFrameIntoClientArea(hwnd, &margins);
     RECT wr = framed_rect(hwnd, client);
@@ -1092,6 +1192,7 @@ int op_proxy_create(void *ctx, uint64_t id, const AsbRwProxyInit *init)
     m->by_surface[id] = &p->root;
     set_aumid(m, p, init->app, init->app_len, false);
     ShowWindow(p->root.hwnd, m->config.no_activate ? SW_SHOWNOACTIVATE : SW_SHOWNORMAL);
+    apply_badge(m, p);
     present(m, &p->root);
     frames_notify(m, id);   /* a frame may already be waiting */
     return 1;
@@ -1368,6 +1469,7 @@ void publish(AsbRwManager *m)
         info.content_w = p->root.render.frame_w;
         info.content_h = p->root.render.frame_h;
         info.window_flags = p->root.state.flags;
+        info.badged = p->badged ? 1u : 0u;
         for (SurfaceWin *w : p->popups) {
             if (info.count >= ASB_RW_MAX_SURFACES) break;
             AsbRwProxySurfaceInfo &si = info.surfaces[info.count++];
@@ -1578,11 +1680,14 @@ LRESULT CALLBACK manager_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_TIMER:
         if (wp == kTickTimer) on_tick(m);
+        else if (wp == kBadgeTimer) { KillTimer(hwnd, kBadgeTimer); refresh_badges(m); }
         return 0;
     case WM_RW_STOP:
         KillTimer(hwnd, kTickTimer);
+        KillTimer(hwnd, kBadgeTimer);
         end_session(m);
         set_host_active(m, false);
+        release_badge(m);
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
@@ -1604,6 +1709,7 @@ DWORD WINAPI ui_thread(LPVOID arg)
     wc.lpszClassName = kMessageClass;
     RegisterClassExW(&wc);
     register_classes(inst);
+    m->taskbar_created = RegisterWindowMessageW(L"TaskbarButtonCreated");
     if (create_device(m)) {
         m->hwnd = CreateWindowExW(0, kMessageClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, inst, nullptr);
         if (m->hwnd) {
@@ -1625,6 +1731,7 @@ DWORD WINAPI ui_thread(LPVOID arg)
     while (PeekMessageW(&msg, nullptr, WM_RW_MESSAGE, WM_RW_MESSAGE, PM_REMOVE)) free((void *)msg.lParam);
     while (PeekMessageW(&msg, nullptr, WM_RW_FRAMES_SOCKET, WM_RW_FRAMES_SOCKET, PM_REMOVE))
         if ((SOCKET)msg.lParam != INVALID_SOCKET) closesocket((SOCKET)msg.lParam);
+    release_badge(m);
     m->dcomp.Reset();
     m->factory.Reset();
     m->context.Reset();

@@ -116,10 +116,33 @@ h.change('windowed',3840,2160);assert(h.enabled());h.close();
 h=harness();h.open();h.change('windowed',2048,1152);h.update({cpuCores:4,ramMb:8192});
 assert.equal(h.el('edit-cpu-cores').value,'4');assert.equal(h.el('edit-windowed-width').value,'2048');assert(h.enabled());h.close();
 for (const flag of ['running','starting','buildingVhdx']) {
-    h=harness({[flag]:true});h.w.openEditVmModal(0);assert.equal(h.w.eval('editVmState'),null);h.close();
-    h=harness();h.open();h.change('windowed',2048,1152);h.update({[flag]:true});assert(!h.enabled());
+    h=harness({[flag]:true,osType:'ubuntu2604lts'});h.w.openEditVmModal(0);
+    assert.equal(h.w.eval('editVmState'),null);h.close();
+    h=harness();h.open();h.change('windowed',2048,1152);h.update({[flag]:true});assert(h.enabled());
     assert(h.el('edit-windowed-width').disabled && h.el('edit-fullscreen-override').disabled);assert(!h.save());h.close();
 }
+for (const mac of [false,true]) {
+    h=harness({running:true},mac);h.open();
+    const toggle=h.el('edit-show-desktop-info');
+    assert(toggle.checked && !toggle.disabled && !h.el('edit-desktop-info-settings').hidden);
+    assert.equal(h.w.document.activeElement,toggle);
+    assert.match(toggle.closest('label').title,/assigned GPU model.*edition.*native architecture.*disk footprint/);
+    assert(h.el('edit-cpu-cores').disabled);
+    h.update({showDesktopInfo:false});assert(!toggle.checked);
+    toggle.checked=true;h.event('edit-show-desktop-info');h.save();
+    const edits=h.commands.filter(m=>m.action==='editVm');
+    assert.equal(edits.length,1);
+    assert.equal(edits[0].field,'showDesktopInfo');
+    assert.equal(edits[0].value,'true');
+    h.close();
+}
+h=harness({osType:'macos27'},true);h.open();
+assert(h.el('edit-desktop-info-settings').hidden && h.el('edit-show-desktop-info').disabled);
+h.close();
+h=harness();h.open();
+h.el('edit-show-desktop-info').checked=false;h.event('edit-show-desktop-info');h.save();
+assert(h.commands.some(m=>m.action==='editVm' && m.field==='showDesktopInfo' && m.value==='false'));
+h.close();
 // Read failures cannot silently overwrite a damaged preference file.
 h=harness({displaySettingsError:-1});h.open();assert(!h.enabled());assert.match(h.el('edit-vm-warn').textContent,/could not be read/);h.close();
 for (const [patch,mac] of [[{osType:'ubuntu2604lts'},false],[{},true],[{osType:'macos27'},true]]) {

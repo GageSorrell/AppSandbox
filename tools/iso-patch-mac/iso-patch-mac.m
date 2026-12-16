@@ -1247,7 +1247,7 @@ static int cmd_build_windows(int argc, char **argv) {
         emit_error(@"build-windows: signed payload zip did not yield resources/appsandbox-agent.exe");
         return 3;
     }
-    emit_log(@"using downloaded signed guest payload");
+    emit_log(@"using downloaded AppSandbox Guest Add-on");
 
     /* NetKVM (virtio-net) ships in its own small vendored zip (BSD-3-Clause), pulled + cached
      * separately because it changes independently of the signed release. Best-effort: a VM without it
@@ -1398,11 +1398,10 @@ static int cmd_build_windows(int argc, char **argv) {
     if (!isTemplate) {
     n += bw_manifest_add(mf, setupCmd,      "\\Windows\\AppSandbox\\setup.cmd");
     n += bw_manifest_add(mf, setupComplete, "\\Windows\\Setup\\Scripts\\SetupComplete.cmd");
-    /* agent + channel helper EXEs (existence-gated -- mirrors generate_vhdx_manifest's bin set;
-     * appsandbox-displays.exe is staged when present in the payload). */
-    const char *bins[] = { "appsandbox-agent.exe", "appsandbox-input.exe", "appsandbox-displays.exe",
-                           "appsandbox-clipboard.exe", "appsandbox-clipboard-reader.exe",
-                           "appsandbox-audio.exe" };
+    /* Older signed payloads may lack some helpers. */
+#define GUEST_FILE(name) name,
+    const char *bins[] = { ASB_WIN_GUEST_SERVICE_EXE, ASB_WIN_GUEST_HELPERS(GUEST_FILE) };
+#undef GUEST_FILE
     for (size_t i = 0; i < sizeof(bins)/sizeof(bins[0]); i++) {
         NSString *src = [binDir stringByAppendingPathComponent:@(bins[i])];
         n += bw_manifest_add(mf, src, [NSString stringWithFormat:@"\\Windows\\AppSandbox\\%s", bins[i]].UTF8String);

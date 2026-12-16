@@ -4,6 +4,17 @@
 #include <stdio.h>
 #include <stddef.h>
 
+/* Files accompanying the service in resources/ and %SystemRoot%\AppSandbox. */
+#define ASB_WIN_GUEST_SERVICE_EXE "appsandbox-agent.exe"
+#define ASB_WIN_GUEST_HELPERS(file) \
+    file("appsandbox-input.exe") \
+    file("appsandbox-displays.exe") \
+    file("appsandbox-clipboard.exe") \
+    file("appsandbox-clipboard-reader.exe") \
+    file("appsandbox-audio.exe") \
+    file("appsandbox-remote-windows.exe") \
+    file("appsandbox-desktop-renderer.dll")
+
 #ifdef __cplusplus
 extern "C" {
 #endif

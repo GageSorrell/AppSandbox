@@ -644,7 +644,7 @@ static void layout(AsbRwFlyout *f, int reposition)
         memset(&mi, 0, sizeof(mi));
         mi.cbSize = sizeof(mi);
         GetMonitorInfoW(MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST), &mi);
-        asb_rw_flyout_place(&anchor, &mi.rcWork, &mi.rcMonitor, width, height, S(f, 12), &out);
+        asb_rw_flyout_place(&anchor, &mi.rcWork, &mi.rcMonitor, width, height, S(f, 6), &out);
         SetWindowPos(f->hwnd, HWND_TOPMOST, out.left, out.top, width, height, SWP_NOACTIVATE);
     } else {
         SetWindowPos(f->hwnd, NULL, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);

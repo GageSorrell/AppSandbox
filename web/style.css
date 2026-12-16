@@ -570,3 +570,11 @@ th.icon-col, td.icon-col {
 .resolution-override { display: flex; gap: 7px; align-items: center; margin-top: 14px; }
 #edit-display-settings .field-warn { display: block; margin: 6px 0 0; }
 #edit-display-settings .field-warn:empty { display: none; }
+
+/* Remote Windows options: side by side, wrapping on narrow editors. */
+#edit-desktop-info-settings, #edit-remote-windows-settings { margin-top: 18px; }
+#edit-remote-windows-settings[hidden] { display: none; }
+#edit-remote-windows-settings h4 { margin: 0 0 10px; font-size: 13px; }
+.remote-windows-options { display: flex; gap: 8px 20px; flex-wrap: wrap; }
+.remote-windows-options label { display: flex; gap: 7px; align-items: center; }
+.remote-windows-options label:has(input:disabled) { color: var(--text-dim); }

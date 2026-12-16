@@ -25,7 +25,9 @@ const proto=read('tools/transport/asb_remote_windows.h');
 assert.match(proto,/#define ASB_CH_RW_CONTROL 9\b/);assert.match(proto,/#define ASB_CH_RW_FRAMES\s+10\b/);assert.match(proto,/#define ASB_CH_RW_FILES\s+11\b/);
 // Windows-host feature: the macOS ivshmem layout does not grow Remote Windows regions.
 assert(!/ASB_CH_RW_|asb_remote_windows/.test(read('tools/transport/asb_shm_layout.h')));
-// Internal only: nothing reaches HTTP, MCP, the operation catalogue or the Python SDK.
+// Internal only: the protocol, sharing and selection never reach HTTP, MCP, the operation catalogue or
+// the Python SDK. The one exposed piece is the per-VM taskbar badge preference (vm_edit taskbarBadge /
+// taskbarBadgeGrayscale), which the API names after the host taskbar, not after this feature.
 for(const file of ['src/app_win/headless.c','src/core/mcp_server.c','src/core/api_contract.c','src/core/api_operations.c',
   'tools/headless-api/asb.py','tools/headless-api/README.md'])
  assert(!/remote[_ ]?windows|asb_rw_|ASB_RW_|ASB_CH_RW_/i.test(read(file)),`${file} must not expose Remote Windows`);
@@ -112,11 +114,12 @@ assert.match(agent,/current != user_exit_session/,'the service does not restart 
 // Host tray: right-click menu contents and dispatch and double-click Show are unchanged; left click opens the selector.
 const menu=/static void tray_show_menu\(HWND hwnd\)\n\{([\s\S]*?)\n\}/.exec(ui)[1];
 const items=[...menu.matchAll(/tray_append\(menu,\s*([^,]+),\s*([^,]+),/g)].map(m=>`${m[1].trim()}|${m[2].trim()}`);
-assert.deepEqual(items,['TRAY_CMD_SHOW|L"Show App Sandbox"','0|NULL','0|v->name','TRAY_CMD_CONNECT_BASE + i|L"\\U0001F4FA  Connect"',
+assert.deepEqual(items,['TRAY_CMD_SHOW|L"Show App Sandbox"','TRAY_CMD_SETTINGS|L"Settings"','0|NULL','0|v->name','TRAY_CMD_CONNECT_BASE + i|L"\\U0001F4FA  Connect"',
  'TRAY_CMD_SHUTDOWN_BASE + i|L"\\u23FB  Shutdown"','TRAY_CMD_STOP_BASE + i|L"\\u2715  Force Stop"','0|NULL','TRAY_CMD_EXIT|L"Exit"'],'right-click menu items unchanged');
-for(const c of ['cmd == TRAY_CMD_SHOW','cmd == TRAY_CMD_EXIT','cmd >= TRAY_CMD_STOP_BASE','cmd >= TRAY_CMD_SHUTDOWN_BASE','cmd >= TRAY_CMD_CONNECT_BASE'])
+for(const c of ['cmd == TRAY_CMD_SHOW','cmd == TRAY_CMD_SETTINGS','cmd == TRAY_CMD_EXIT','cmd >= TRAY_CMD_STOP_BASE','cmd >= TRAY_CMD_SHUTDOWN_BASE','cmd >= TRAY_CMD_CONNECT_BASE'])
  assert(menu.includes(c),`right-click dispatch keeps ${c}`);
-const trayCase=/case WM_TRAYICON:([\s\S]*?)return 0;\n\n    case WM_TIMER:/.exec(ui)[1];
+assert.match(menu,/asb_manager_settings\(g_manager\)/,'tray Settings opens the manager Settings page');
+const trayCase=/case WM_TRAYICON:([\s\S]*?)return 0;\n\s*}\n\n    case WM_TIMER:/.exec(ui)[1];
 assert.match(trayCase,/case ASB_RW_TRAY_DOUBLE:[\s\S]*?ShowWindow\(hwnd, SW_RESTORE\);\s*SetForegroundWindow\(hwnd\);/,'double click shows App Sandbox');
 assert.match(trayCase,/case ASB_RW_TRAY_MENU:[\s\S]*?tray_show_menu\(hwnd\);/,'right click shows the same menu');
 assert.match(ui,/asb_rw_tray_timer\(&g_tray_clicks[\s\S]*?rw_selector_open\(\);/,'a deferred single left click opens the selector');

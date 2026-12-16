@@ -108,6 +108,8 @@ typedef enum AsbRwType {
     ASB_RW_DRAG_PROBE = 20,            /* host -> guest: AsbRwDrag, the pointer left a proxy with a button held */
     ASB_RW_DRAG_STATE = 21,            /* guest -> host: AsbRwDrag, the helper drives / released the guest pointer */
     ASB_RW_DRAG_ACK = 22,              /* host -> guest: AsbRwDrag, allow / cancel / button released */
+    /* only while ASB_RW_CAP_CORNERS is negotiated; see "Corner style" below */
+    ASB_RW_CORNER_STYLE = 23,          /* host -> guest: AsbRwCorners for every shared framed window */
     /* frames (channel 10); see "Frame channel" below */
     ASB_RW_FRAME = 32,                 /* guest -> host: AsbRwFrameHeader + data_bytes */
     ASB_RW_FRAME_RELEASE = 33,         /* host -> guest: resource/slot may be reused */
@@ -174,7 +176,8 @@ const char *asb_rw_error_text(uint32_t code);   /* actionable English message */
 #define ASB_RW_CAP_FILES_TO_GUEST   0x00000100u
 #define ASB_RW_CAP_FILES_FROM_GUEST 0x00000200u
 #define ASB_RW_CAP_GUEST_SELECTOR   0x00000400u   /* guest tray flyout */
-#define ASB_RW_CAP_KNOWN_MASK       0x000007FFu
+#define ASB_RW_CAP_CORNERS          0x00000800u   /* CORNER_STYLE (optional) */
+#define ASB_RW_CAP_KNOWN_MASK       0x00000FFFu
 /* Minimum set for sharing; anything less means "upgrade the guest components". */
 #define ASB_RW_CAP_REQUIRED (ASB_RW_CAP_INVENTORY | ASB_RW_CAP_SELECTION | ASB_RW_CAP_PRIVATE_DISPLAY | \
                              ASB_RW_CAP_FRAMES_CPU | ASB_RW_CAP_POPUPS | ASB_RW_CAP_GEOMETRY | \
@@ -337,6 +340,20 @@ typedef struct AsbRwActivate {
 } AsbRwActivate;
 
 typedef struct AsbRwClose { uint64_t id; uint32_t error; } AsbRwClose;
+
+/*
+ * ---- Corner style (ASB_RW_CAP_CORNERS on both sides; optional) ----
+ *   CORNER_STYLE  host -> guest, sent after HELLO (and again when it changes). ROUND / SQUARE:
+ *                 the helper sets that DWM corner preference on every shared root and owned
+ *                 window, so the captured frame matches the host proxy's corners; it restores each
+ *                 window's own preference when the window stops being shared, on LEAVE, and when
+ *                 the session ends. LEAVE (the initial state): windows keep their own preference.
+ *                 Menus, tooltips and other popups are never changed.
+ */
+#define ASB_RW_CORNERS_LEAVE  0u
+#define ASB_RW_CORNERS_ROUND  1u
+#define ASB_RW_CORNERS_SQUARE 2u
+typedef struct AsbRwCorners { uint32_t style; } AsbRwCorners;
 
 #define ASB_RW_SURFACE_ROOT    1u
 #define ASB_RW_SURFACE_OWNED   2u   /* owned dialog/window */
@@ -556,6 +573,7 @@ typedef union AsbRwPayload {
     AsbRwGeometry geometry;
     AsbRwActivate activate;
     AsbRwClose close;
+    AsbRwCorners corners;
     AsbRwHitTest hit_test;
     AsbRwWindowState window_state;
     AsbRwWindowIcon window_icon;

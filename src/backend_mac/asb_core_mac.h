@@ -21,6 +21,7 @@ typedef struct {
     AsbVmId unique_id;
     char    name[256];
     char    os_type[32];
+    BOOL    desktop_info_disabled;   /* Missing config entry defaults to enabled. */
     char    disk_directory[1024];  /* Optional disk parent; metadata stays in Application Support. */
     char    admin_user[64];
     char    admin_pass[512];       /* UTF-8 storage for up to 127 Windows UTF-16 units. */

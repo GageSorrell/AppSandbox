@@ -36,6 +36,22 @@ change security settings. Native Windows 11 host/guest qualification remains a
 separate acceptance gate; successful compilation and protocol tests do not prove
 physical monitor, focus, rendering or guest-driver behavior.
 
+## Self-updating Windows guests
+
+On Windows hosts, a Windows guest whose Guest Add-on supports self-updating can be
+updated from the host: the API's `vm_guest_update` operation (Python
+`guest_update()`), or `tools\UpdateLocalInstall.ps1`, which also rebuilds and updates
+the host installation. AppSandbox shares its `resources` and `drivers` folders with
+each Windows VM it starts; the guest copies the update from them, replaces the Guest
+Add-on files, updates any AppSandbox driver that changed, and restarts its service.
+Its log is `%SystemRoot%\AppSandbox\update\update.log`, and the replaced files are kept
+in `%SystemRoot%\AppSandbox\update\backup`.
+
+A guest whose Guest Add-on predates self-updating reports `agent_too_old`. Upgrade it
+once with the procedure below; later updates can use `vm_guest_update`.
+
+## Upgrading by hand
+
 Copy this prompt into Claude or Codex to update the guest components in an existing Windows or macOS VM.
 
 ```text
@@ -59,8 +75,8 @@ Detect the guest's native architecture and locate the package:
 - macOS ARM64: the guest helpers inside
   AppSandbox.app/Contents/Resources/agent_mac/.
 
-Windows needs the full ZIP, including resources/ and drivers/, not just
-AppSandbox.exe. The component lists below are not exhaustive: future releases may
+The AppSandbox Guest Add-on for Windows is in the matching release ZIP under
+resources/ and drivers/. The component lists below are not exhaustive: future releases may
 add or change guest files, drivers and services. You are responsible for
 identifying and updating every applicable guest component in the supplied release.
 Check its OS requirements and package contents; if anything is unclear, carefully
@@ -81,11 +97,12 @@ Preserve a local log and rollback instructions.
 
 For Windows:
 
-- Stop AppSandboxAgent and its helpers. Replace these resources/ files in
+- Stop the AppSandbox Guest Add-on service (ID AppSandboxAgent) and its helpers.
+  Replace these resources/ files in
   %SystemRoot%\AppSandbox\: appsandbox-agent.exe, appsandbox-input.exe,
   appsandbox-displays.exe, appsandbox-clipboard.exe,
-  appsandbox-clipboard-reader.exe and appsandbox-audio.exe.
-- Preserve the automatic LocalSystem service and verify its executable path.
+  appsandbox-clipboard-reader.exe, appsandbox-audio.exe,
+  appsandbox-remote-windows.exe and appsandbox-desktop-renderer.dll.
 - Use the package's bundled drivers\devcon.exe with
   update <full-INF-path> <exact-hardware-ID> to update AppSandboxVDD.inf for
   ROOT\AppSandboxVDD and AppSandboxVAD.inf for ROOT\AppSandboxVAD. On Mac-hosted
@@ -95,6 +112,10 @@ For Windows:
   repeating it creates duplicate devices.
 - Leave GPU/vendor driver provisioning to the updated host and agent. Preserve
   unrelated drivers and working networking.
+- Run "%SystemRoot%\AppSandbox\appsandbox-agent.exe" --install from an elevated
+  Command Prompt. It updates the display name and description on the existing
+  AppSandboxAgent service and starts it. Verify the service's automatic startup,
+  LocalSystem account and executable path.
 
 For macOS:
 
