@@ -695,6 +695,7 @@ static UINT display_menu_items(void *context, UINT which, ViewerChromeMenuItem *
     if (!d || !d->running || which != IDC_CHROME_VIEW || capacity < 1) return 0;
     items[0].id = IDC_BTN_SESSION_TOGGLE;
     items[0].text = L"Enhanced Session";
+    items[0].group = NULL;
     items[0].flags = VIEWER_MENU_TOGGLE | VIEWER_MENU_ENABLED | (d->enhanced_mode ? VIEWER_MENU_CHECKED : 0);
     return 1;
 }
@@ -882,7 +883,9 @@ static DWORD WINAPI display_thread_proc(LPVOID param)
 
     winui = d->ole_inited && SUCCEEDED(asb_winui_thread_start());
     if (winui) {
-        ViewerChromeConfig chrome = {FALSE, FALSE, 0, display_menu_items, d};
+        /* The RDP viewer needs no palette callback: its Enhanced Session toggle becomes
+           "View: Toggle Enhanced Session" from the View menu. */
+        ViewerChromeConfig chrome = {FALSE, FALSE, 0, display_menu_items, d, d->vm_name};
         d->chrome = viewer_chrome_create(d->hwnd, &chrome);
     }
     GetClientRect(d->hwnd, &rc);

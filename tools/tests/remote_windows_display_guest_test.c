@@ -29,6 +29,8 @@ typedef struct Output {
     BOOL available, active;
     UINT32 width, height;
     LONG x, y;
+    INT32 scale_min, scale_cur, scale_max; /* relative DPI steps of the source */
+    int scale_sets;
 } Output;
 static Output g_out[OUT_COUNT];
 static int g_applies, g_validates, g_saves, g_allow_changes, g_last_count;
@@ -119,9 +121,39 @@ static LONG WINAPI fake_query(UINT32 flags, UINT32 *count, DISPLAYCONFIG_PATH_IN
     return ERROR_SUCCESS;
 }
 
+/* Undocumented DPI scale types -3 (get) and -4 (set), addressed by source. */
+typedef struct FakeScaleGet { DISPLAYCONFIG_DEVICE_INFO_HEADER header; INT32 minimum, current, maximum; } FakeScaleGet;
+typedef struct FakeScaleSet { DISPLAYCONFIG_DEVICE_INFO_HEADER header; INT32 relative; } FakeScaleSet;
+static Output *output_for_source(const DISPLAYCONFIG_DEVICE_INFO_HEADER *header)
+{
+    CHECK(header->adapterId.LowPart == 1);
+    for (int i = 0; i < OUT_COUNT; ++i)
+        if (g_out[i].available && g_out[i].active && g_out[i].source == header->id) return &g_out[i];
+    return NULL;
+}
+static LONG WINAPI fake_set_info(DISPLAYCONFIG_DEVICE_INFO_HEADER *header)
+{
+    FakeScaleSet *request = (FakeScaleSet *)header;
+    Output *o = output_for_source(header);
+    CHECK(header->type == (DISPLAYCONFIG_DEVICE_INFO_TYPE)-4 && header->size == sizeof(*request));
+    if (!o) return ERROR_NOT_FOUND;
+    CHECK(request->relative >= o->scale_min && request->relative <= o->scale_max);
+    o->scale_cur = request->relative;
+    ++o->scale_sets;
+    return ERROR_SUCCESS;
+}
+
 static LONG WINAPI fake_info(DISPLAYCONFIG_DEVICE_INFO_HEADER *header)
 {
     DISPLAYCONFIG_TARGET_DEVICE_NAME *name = (DISPLAYCONFIG_TARGET_DEVICE_NAME *)header;
+    if (header->type == (DISPLAYCONFIG_DEVICE_INFO_TYPE)-3) {
+        FakeScaleGet *reply = (FakeScaleGet *)header;
+        Output *o = output_for_source(header);
+        CHECK(header->size == sizeof(*reply));
+        if (!o) return ERROR_NOT_FOUND;
+        reply->minimum = o->scale_min; reply->current = o->scale_cur; reply->maximum = o->scale_max;
+        return ERROR_SUCCESS;
+    }
     CHECK(header->type == DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME && header->size == sizeof(*name));
     for (int i = 0; i < OUT_COUNT; ++i) {
         if (g_out[i].target != header->id) continue;
@@ -242,6 +274,7 @@ static void WINAPI fake_sleep(DWORD ms) { (void)ms; ++sleeps; }
 #define GetDisplayConfigBufferSizes fake_sizes
 #define QueryDisplayConfig fake_query
 #define DisplayConfigGetDeviceInfo fake_info
+#define DisplayConfigSetDeviceInfo fake_set_info
 #define SetDisplayConfig fake_set
 #define Sleep fake_sleep
 #include "../agent/remote_windows_display.c"
@@ -753,6 +786,52 @@ static void rescue_tests(void)
     CloseHandle(g_display_stop);
 }
 
+/* --set-scale: nearest supported step, only AppSandbox outputs, no redundant set. The
+   registry half (custom scaling) is not run here: it writes the real HKCU. */
+static void scale_tests(void)
+{
+    ScaleSteps rec150 = {-2, 0, 6};   /* 100..350%, recommended 150% */
+    CHECK(scale_relative(&rec150, 0) == 0);
+    CHECK(scale_relative(&rec150, 100) == -2 && scale_relative(&rec150, 112) == -2);
+    CHECK(scale_relative(&rec150, 137) == -1 && scale_relative(&rec150, 138) == 0);
+    CHECK(scale_relative(&rec150, 275) == 4);   /* tie between 250 and 300: the lower */
+    CHECK(scale_relative(&rec150, 500) == 6 && scale_percent(&rec150, 6) == 350);
+    ScaleSteps only100 = {0, 0, 0};
+    CHECK(scale_relative(&only100, 250) == 0 && scale_percent(&only100, 0) == 100);
+
+    UINT32 applied = 0;
+    model_reset();
+    g_out[OUT_DESKTOP].scale_min = -1; g_out[OUT_DESKTOP].scale_max = 3;   /* 100..200%, rec 125% */
+    g_out[OUT_FOREIGN].available = g_out[OUT_FOREIGN].active = TRUE;
+    g_out[OUT_FOREIGN].width = 1024; g_out[OUT_FOREIGN].height = 768; g_out[OUT_FOREIGN].x = 1920;
+    g_out[OUT_FOREIGN].scale_max = 2;
+    private_active(1280, 720, 1920 + 1024, 0);
+    g_out[OUT_PRIVATE].scale_min = -2; g_out[OUT_PRIVATE].scale_max = 1;  /* 100..175%, rec 150% */
+    CHECK(set_scale_steps(150, &applied) == ERROR_SUCCESS && applied == 150);
+    CHECK(g_out[OUT_DESKTOP].scale_cur == 1 && g_out[OUT_DESKTOP].scale_sets == 1);
+    CHECK(g_out[OUT_PRIVATE].scale_cur == 0 && g_out[OUT_PRIVATE].scale_sets == 0);  /* already 150% */
+    CHECK(g_out[OUT_FOREIGN].scale_sets == 0);
+    CHECK(set_scale_steps(150, &applied) == ERROR_SUCCESS && applied == 150 &&
+          g_out[OUT_DESKTOP].scale_sets == 1);
+    CHECK(set_scale_steps(300, &applied) == ERROR_SUCCESS && applied == 200 &&
+          g_out[OUT_DESKTOP].scale_cur == 3 && g_out[OUT_PRIVATE].scale_cur == 1);
+    CHECK(set_scale_steps(0, &applied) == ERROR_SUCCESS && applied == 125 &&
+          g_out[OUT_DESKTOP].scale_cur == 0 && g_out[OUT_PRIVATE].scale_cur == 0);
+    CHECK(g_out[OUT_FOREIGN].scale_sets == 0 && g_out[OUT_FOREIGN].scale_cur == 0);
+
+    /* Only a foreign output is active. */
+    model_reset();
+    g_out[OUT_DESKTOP].active = FALSE;
+    g_out[OUT_FOREIGN].available = g_out[OUT_FOREIGN].active = TRUE;
+    g_out[OUT_FOREIGN].width = 1024; g_out[OUT_FOREIGN].height = 768;
+    CHECK(set_scale_steps(150, &applied) == ERROR_NOT_FOUND && g_out[OUT_FOREIGN].scale_sets == 0);
+
+    /* A range outside the known steps means the undocumented layout changed. */
+    model_reset();
+    g_out[OUT_DESKTOP].scale_min = -12;
+    CHECK(set_scale_steps(150, &applied) == ERROR_INVALID_DATA && g_out[OUT_DESKTOP].scale_sets == 0);
+}
+
 int main(void)
 {
     CHECK(asb_display_role(L"\\\\?\\DISPLAY#ASB0001#5&1&0&UID256#{guid}") == ASB_DISPLAY_DESKTOP);
@@ -764,8 +843,9 @@ int main(void)
     g_strict_modes = FALSE;
     watcher_tests();
     rescue_tests();
+    scale_tests();
     puts("PASS guest identity, private topology apply/verify, desktop stays primary, resize/re-arrival, "
-         "unsupported topologies/modes, saved-preference isolation, restoration ordering, retries "
-         "and unparked windows returned from the private output");
+         "unsupported topologies/modes, saved-preference isolation, restoration ordering, retries, "
+         "unparked windows returned from the private output and DPI scale steps");
     return 0;
 }

@@ -75,7 +75,9 @@ if ($chrome -match 'viewer_chrome_menu_anchor' -or
     throw 'The viewer menus are WinUI; do not reintroduce Win32 popup menus.'
 }
 $menuChecks = @(
-    'ViewerChromeConfig chrome = \{ TRUE, TRUE, WM_IDD_TAKE_CONTROL, idd_chrome_menu_items, d \};',
+    'ViewerChromeConfig chrome = \{ TRUE, TRUE, WM_IDD_TAKE_CONTROL, idd_chrome_menu_items, d, d->vm_name \};',
+    # Command palette (AppSandbox-d2d.6): the sizing radios form one palette flow.
+    'if \(items\[i\]\.id != IDM_SCALE_TO_FIT\) items\[i\]\.group = L"Display Sizing";',
     'else if \(LOWORD\(wp\) >= IDM_SEND_SAS && LOWORD\(wp\) <= IDM_SHOW_LOG\) idd_command\(d, LOWORD\(wp\)\);',
     'if \(!viewer_chrome_show_options_menu\(d->chrome, &anchor\)\)',
     'case WM_IDD_VIEWER_OPTIONS:\s*if \(d && d->fullscreen\) idd_show_fullscreen_menu\(d\);',
@@ -88,6 +90,37 @@ foreach ($pattern in $menuChecks) {
     if ($viewer -notmatch $pattern) { throw "Viewer menu integration missing: $pattern" }
 }
 if ($viewer -match 'GetSystemMenu|WM_INITMENU') { throw 'The window menu must stay stock.' }
+# Command palette (AppSandbox-d2d.6): the idle palette box replaces the centered title, shows the
+# configured guest name (not the window text), is a drag-bar hole, and opens an owned popup whose
+# chosen rows run from a posted message after it closes.
+$rdp = Get-Content (Join-Path $repo 'src/backend_win/vm_display.c') -Raw
+if ($rdp -notmatch 'ViewerChromeConfig chrome = \{FALSE, FALSE, 0, display_menu_items, d, d->vm_name\};') {
+    throw 'RDP viewer palette integration missing: guest name in the chrome config.'
+}
+$paletteChecks = @(
+    'Button palette_box;',
+    'RECT holes\[3\];',
+    'palette_box\.as<FrameworkElement>\(\)\}\)\s*if \(bounds\(element, next\.holes\[next\.count\]\)\) \+\+next\.count;',
+    'left\.Children\(\)\.Append\(title_icon\);',
+    'const double width = std::floor\(std::min\(palette_box_dip, room\)\);',
+    '"Command palette, " \+ guest_name',
+    'AutomationProperties::SetHelpText\(palette_box, palette_keybind\);',
+    'guest_name = value\(config\.guest_name\);',
+    'viewer_palette_root\(power_items, power_count, view_items, view_count,',
+    'palette_filter_score\(query\.c_str\(\), level\.rows\[i\]\.text\.c_str\(\)',
+    'PostMessageW\(parent, palette_run_message\(\), 0, 0\);',
+    'if \(msg == palette_run_message\(\)\)',
+    'PostMessageW\(parent, config\.palette_message, pending_id, reinterpret_cast<LPARAM>\(choice\)\)',
+    'case VirtualKey::Escape: palette_back\(\); break;',
+    'if \(!open_popup\(position, width, height, content\)\)',
+    'return chrome && \(chrome->options_window \|\| chrome->palette_open \|\|'
+)
+foreach ($pattern in $paletteChecks) {
+    if ($chrome -notmatch $pattern) { throw "Viewer command palette integration missing: $pattern" }
+}
+if ($chrome -match 'title_panel|title_text|fit_title|sync_title|GetWindowTextW\(parent') {
+    throw 'The palette box replaces the centered title; the chrome no longer reads the window text.'
+}
 $commands = @"
 @echo off
 call "$vcvars" >nul
@@ -96,9 +129,13 @@ cl /nologo /W4 /WX /DUNICODE /D_UNICODE /DVIEWER_CHROME_STATE_ONLY /I"$repo\src\
 if errorlevel 1 exit /b %errorlevel%
 .\viewer-chrome-test.exe
 if errorlevel 1 exit /b %errorlevel%
-cl /nologo /W4 /WX /TC /DUNICODE /D_UNICODE /I"$output" /Fe:viewer-menu-test.exe "$repo\tools\tests\viewer_menu_test.c" /link user32.lib
+cl /nologo /W4 /WX /DUNICODE /D_UNICODE /DVIEWER_CHROME_STATE_ONLY /I"$output" /I"$repo\src\app_win" /Fe:viewer-menu-test.exe "$repo\tools\tests\viewer_menu_test.c" "$repo\src\backend_win\viewer_chrome.cpp" /link user32.lib
 if errorlevel 1 exit /b %errorlevel%
 .\viewer-menu-test.exe
+if errorlevel 1 exit /b %errorlevel%
+cl /nologo /W4 /WX /DUNICODE /D_UNICODE /Fe:palette-filter-test.exe "$repo\tools\tests\palette_filter_test.c" "$repo\src\backend_win\palette_filter.c"
+if errorlevel 1 exit /b %errorlevel%
+.\palette-filter-test.exe
 exit /b %errorlevel%
 "@
 $script = Join-Path $output 'run.cmd'

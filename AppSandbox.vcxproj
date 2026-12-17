@@ -224,7 +224,9 @@ xcopy /Y /I "$(SolutionDir)tools\win-mesa-gl\prebuilt\x64\*.dll" "$(OutDir)resou
     <ClCompile Include="src\app_win\display_resolution_command.c" />
     <ClCompile Include="src\backend_win\vm_display.c" />
     <ClCompile Include="src\backend_win\vm_display_idd.c" />
+    <ClCompile Include="src\backend_win\host_displays.c" />
     <ClCompile Include="src\backend_win\agent_overlay.c" />
+    <ClCompile Include="src\backend_win\palette_filter.c" />
     <ClCompile Include="src\backend_win\viewer_chrome.cpp">
       <CompileAs>CompileAsCpp</CompileAs>
       <LanguageStandard>stdcpp20</LanguageStandard>
@@ -278,6 +280,7 @@ xcopy /Y /I "$(SolutionDir)tools\win-mesa-gl\prebuilt\x64\*.dll" "$(OutDir)resou
     <ClInclude Include="tools\transport\asb_display_resize.h" />
     <ClInclude Include="src\backend_win\agent_overlay.h" />
     <ClInclude Include="src\backend_win\viewer_chrome.h" />
+    <ClInclude Include="src\backend_win\palette_filter.h" />
     <ClInclude Include="src\backend_win\dcomp_c.h" />
     <ClInclude Include="src\backend_win\gpu_broker.h" />
     <ClInclude Include="src\backend_win\remote_windows_frames_host.h" />
@@ -287,6 +290,7 @@ xcopy /Y /I "$(SolutionDir)tools\win-mesa-gl\prebuilt\x64\*.dll" "$(OutDir)resou
     <ClInclude Include="tools\agent\remote_windows_flyout.h" />
     <ClInclude Include="src\backend_win\remote_windows_proxy.h" />
     <ClInclude Include="src\backend_win\remote_windows_badge.h" />
+    <ClInclude Include="src\backend_win\host_displays.h" />
     <ClInclude Include="tools\transport\asb_rw_frames.h" />
   </ItemGroup>
   <ItemGroup>

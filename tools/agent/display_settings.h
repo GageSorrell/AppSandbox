@@ -6,6 +6,13 @@
 #include <string.h>
 #include <wchar.h>
 
+/* Host-chosen DPI scale of the AppSandbox outputs, in percent (0 = the guest's own). */
+#define ASB_DISPLAY_SCALE_MIN 100u
+#define ASB_DISPLAY_SCALE_MAX 500u
+/* Created by the agent service; the display watcher signals it after each topology pass,
+   so the agent can apply the scale again. */
+#define ASB_DISPLAY_CHANGED_EVENT L"Global\\AppSandboxDisplayChanged"
+
 static __inline BOOL asb_display_settings_path(wchar_t *path, UINT capacity)
 {
     static const wchar_t suffix[] = L"\\AppSandbox\\display_settings.cfg";

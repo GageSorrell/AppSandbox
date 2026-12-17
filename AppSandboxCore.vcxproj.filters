@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="Backend Win">
+      <UniqueIdentifier>{5EA1B8E2-8F3C-4A25-B21D-6E7D9C0A1234}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="src\backend_win\keybind.c">
+      <Filter>Backend Win</Filter>
+    </ClCompile>
+    <ClInclude Include="src\backend_win\keybind.h">
+      <Filter>Backend Win</Filter>
+    </ClInclude>
+  </ItemGroup>
+</Project>

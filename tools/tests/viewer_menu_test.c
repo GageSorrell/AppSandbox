@@ -76,6 +76,56 @@ static void layout(const ViewerChromeMenuItem *list, int n, const wchar_t *const
     }
 }
 
+/* Command palette root (AppSandbox-d2d.6), built by the chrome from the same Power and View lists:
+   every enabled menu id is a root command or a choice of a root flow, and each radio group is one
+   flow. Returns the number of flow rows. */
+static int palette(VmDisplayIdd *d, ViewerPaletteRootRow *rows, int *row_count)
+{
+    static ViewerChromeMenuItem power[VIEWER_CHROME_MENU_CAPACITY], view[VIEWER_CHROME_MENU_CAPACITY];
+    const ViewerChromeMenuItem *choices[VIEWER_CHROME_MENU_CAPACITY];
+    int np = items(d, IDC_CHROME_POWER, power), nv = items(d, IDC_CHROME_VIEW, view), n, i, j, flows = 0;
+    n = (int)viewer_palette_root(power, (UINT)np, view, (UINT)nv, rows, 2 * VIEWER_CHROME_MENU_CAPACITY);
+    for (i = 0; i < n; ++i) {
+        CHECK(rows[i].item && rows[i].prefix);
+        CHECK(!(rows[i].item->flags & VIEWER_MENU_SEPARATOR));
+        if (rows[i].group) {
+            CHECK(rows[i].flags & VIEWER_PALETTE_FLOW);
+            CHECK(rows[i].item->flags & VIEWER_MENU_RADIO);
+            ++flows;
+        } else {
+            CHECK(!(rows[i].flags & VIEWER_PALETTE_FLOW) && rows[i].flags == rows[i].item->flags);
+            CHECK(!rows[i].item->group || (rows[i].item->flags & VIEWER_MENU_ENABLED)); /* notes are dropped */
+        }
+        /* Power rows first, then View. */
+        if (i && !wcscmp(rows[i].prefix, L"Power")) CHECK(!wcscmp(rows[i - 1].prefix, L"Power"));
+    }
+    for (j = 0; j < np + nv; ++j) {
+        const ViewerChromeMenuItem *item = j < np ? &power[j] : &view[j - np];
+        BOOL found = FALSE;
+        if ((item->flags & VIEWER_MENU_SEPARATOR) || !(item->flags & VIEWER_MENU_ENABLED)) continue;
+        for (i = 0; i < n && !found; ++i) {
+            if (!rows[i].group) found = rows[i].item == item;
+            else {
+                const wchar_t *note = NULL;
+                const ViewerChromeMenuItem *const *c = choices;
+                UINT k, count = viewer_palette_group(j < np ? power : view, (UINT)(j < np ? np : nv),
+                                                     rows[i].group, choices, VIEWER_CHROME_MENU_CAPACITY, &note);
+                for (k = 0; k < count && !found; ++k) found = c[k] == item;
+            }
+        }
+        CHECK(found);
+    }
+    *row_count = n;
+    return flows;
+}
+
+static const ViewerPaletteRootRow *palette_find(const ViewerPaletteRootRow *rows, int n, UINT id)
+{
+    int i;
+    for (i = 0; i < n; ++i) if (!rows[i].group && rows[i].item->id == id) return &rows[i];
+    return NULL;
+}
+
 static void reset(VmDisplayIdd *d, const wchar_t *os)
 {
     ZeroMemory(d, sizeof(*d));
@@ -135,6 +185,31 @@ int main(void)
     CHECK(!enabled(find(list, n, IDM_FULLSCREEN)));          /* overlay not ready */
     CHECK(!enabled(find(list, n, IDM_AUTO_DISPLAYS)));       /* watcher state unknown */
 
+    /* Palette without the resize driver: the 3 sizing radios are one flow, unavailable, with the
+       hint as its note; the hint is no command of its own. */
+    {
+        ViewerPaletteRootRow rows[2 * VIEWER_CHROME_MENU_CAPACITY];
+        const ViewerChromeMenuItem *choices[VIEWER_CHROME_MENU_CAPACITY];
+        const wchar_t *note = NULL;
+        int count = 0, flow = -1;
+        sas_supported = FALSE;
+        CHECK(palette(&d, rows, &count) == 1);
+        for (i = 0; i < count; ++i) if (rows[i].group) flow = i;
+        CHECK(flow >= 0 && !wcscmp(rows[flow].group, L"Display Sizing") && !wcscmp(rows[flow].prefix, L"View"));
+        CHECK(!(rows[flow].flags & VIEWER_MENU_ENABLED) && (rows[flow].flags & VIEWER_MENU_CHECKED));
+        CHECK(rows[flow].item->id == IDM_MODE_FIXED);
+        CHECK(rows[flow].note && !wcscmp(rows[flow].note, L"Resizing modes need the AppSandbox display driver in the guest"));
+        CHECK(!palette_find(rows, count, IDM_RESIZE_HINT));
+        CHECK(!palette_find(rows, count, IDM_MODE_FIXED) && !palette_find(rows, count, IDM_MODE_RESIZE_GUEST));
+        n = items(&d, IDC_CHROME_VIEW, list);
+        CHECK(viewer_palette_group(list, (UINT)n, L"Display Sizing", choices, VIEWER_CHROME_MENU_CAPACITY, &note) == 3);
+        CHECK(choices[0]->id == IDM_MODE_RESIZE_GUEST && choices[1]->id == IDM_MODE_RESIZE_WINDOW && choices[2]->id == IDM_MODE_FIXED);
+        CHECK(note && !wcscmp(note, L"Resizing modes need the AppSandbox display driver in the guest"));
+        /* Disabled commands stay listed (dimmed): Send Ctrl+Alt+Del, Scale to Fit. */
+        CHECK(palette_find(rows, count, IDM_SEND_SAS) && !(palette_find(rows, count, IDM_SEND_SAS)->flags & VIEWER_MENU_ENABLED));
+        CHECK(palette_find(rows, count, IDM_SCALE_TO_FIT) && (palette_find(rows, count, IDM_SCALE_TO_FIT)->flags & VIEWER_MENU_TOGGLE));
+    }
+
     /* View, Windows guest with resize: exact layout, item kinds and live checks. */
     resizable(&d);
     overlay_ready = TRUE; monitor_state = 1;
@@ -154,6 +229,38 @@ int main(void)
     CHECK(checked(find(list, n, IDM_PIN_CONTROLS)) && checked(find(list, n, IDM_SHARE_CLIPBOARD)));
     CHECK(!checked(find(list, n, IDM_XMIT_HOTKEYS)) && checked(find(list, n, IDM_AUDIO_MUTE)));
     CHECK(enabled(find(list, n, IDM_AUTO_DISPLAYS)) && checked(find(list, n, IDM_AUTO_DISPLAYS)));
+
+    /* Palette with resize: every enabled Power and View id is reachable; Power commands, View
+       toggles and the Display Sizing flow (current choice Fixed, no note) in menu order. */
+    {
+        static const UINT order[] = { IDM_SEND_SAS, IDM_POWER_SHUTDOWN, IDM_POWER_STOP, IDM_CLOSE_WINDOW, 0,
+            IDM_SCALE_TO_FIT, IDM_FULLSCREEN, IDM_PIN_CONTROLS, IDM_SHARE_CLIPBOARD, IDM_XMIT_HOTKEYS,
+            IDM_AUDIO_MUTE, IDM_AUTO_DISPLAYS, IDM_SHOW_LOG };
+        ViewerPaletteRootRow rows[2 * VIEWER_CHROME_MENU_CAPACITY];
+        int count = 0;
+        sas_supported = TRUE;
+        CHECK(palette(&d, rows, &count) == 1);
+        CHECK(count == (int)ARRAYSIZE(order));
+        for (i = 0; i < count; ++i) {
+            if (!order[i]) {
+                CHECK(rows[i].group && !wcscmp(rows[i].group, L"Display Sizing"));
+                CHECK((rows[i].flags & VIEWER_MENU_ENABLED) && (rows[i].flags & VIEWER_MENU_CHECKED));
+                CHECK(rows[i].item->id == IDM_MODE_FIXED && !rows[i].note);
+                continue;
+            }
+            CHECK(!rows[i].group && rows[i].item->id == order[i]);
+            CHECK(!wcscmp(rows[i].prefix, i < 4 ? L"Power" : L"View"));
+            CHECK(!!(rows[i].flags & VIEWER_MENU_TOGGLE) == (i > 4 && order[i] != IDM_SHOW_LOG));
+        }
+        CHECK(palette_find(rows, count, IDM_SHARE_CLIPBOARD)->flags & VIEWER_MENU_CHECKED);
+        CHECK(!(palette_find(rows, count, IDM_XMIT_HOTKEYS)->flags & VIEWER_MENU_CHECKED));
+        /* Too small a buffer truncates rather than overflows. */
+        {
+            ViewerChromeMenuItem power[VIEWER_CHROME_MENU_CAPACITY];
+            int np = items(&d, IDC_CHROME_POWER, power);
+            CHECK(viewer_palette_root(power, (UINT)np, NULL, 0, rows, 2) == 2);
+        }
+    }
 
     /* Mode switching: only an available, different mode toggles; exactly one radio item is checked. */
     CHECK(idd_current_mode_command(&d) == IDM_MODE_FIXED);
@@ -181,7 +288,47 @@ int main(void)
     idd_toggle_match(&d);
     CHECK(size_updates == 1 && d.size_mode == DISPLAY_SIZE_WINDOW && idd_current_mode_command(&d) == IDM_MODE_RESIZE_GUEST);
     CHECK(!idd_mode_command_available(&d, IDM_MODE_FIXED));
+    {
+        ViewerPaletteRootRow rows[2 * VIEWER_CHROME_MENU_CAPACITY];
+        int count = 0;
+        CHECK(palette(&d, rows, &count) == 1);
+        CHECK(!palette_find(rows, count, IDM_SEND_SAS) && !palette_find(rows, count, IDM_AUTO_DISPLAYS));
+    }
 
-    puts("PASS viewer menus: Power/View items, order, separators, item kinds, enablement, checks, radio modes, guest-type gating, mode switching");
+    /* Palette model edge cases: ungrouped radios stay plain rows; a note may precede its radios;
+       an enabled grouped command stays a command; the RDP viewer's single toggle needs no callback. */
+    {
+        static const ViewerChromeMenuItem loose[] = {
+            { 1, VIEWER_MENU_RADIO | VIEWER_MENU_ENABLED | VIEWER_MENU_CHECKED, L"A", NULL },
+            { 2, VIEWER_MENU_RADIO | VIEWER_MENU_ENABLED, L"B", NULL },
+            { 3, VIEWER_MENU_COMMAND, L"Why", L"G" },
+            { 0, VIEWER_MENU_SEPARATOR, NULL, NULL },
+            { 4, VIEWER_MENU_RADIO, L"G1", L"G" },
+            { 5, VIEWER_MENU_RADIO | VIEWER_MENU_ENABLED, L"G2", L"G" },
+            { 6, VIEWER_MENU_COMMAND | VIEWER_MENU_ENABLED, L"Go", L"G" },
+            { 7, VIEWER_MENU_RADIO | VIEWER_MENU_ENABLED, L"H1", L"H" },
+        };
+        static const ViewerChromeMenuItem rdp[] = {
+            { 0x500, VIEWER_MENU_TOGGLE | VIEWER_MENU_ENABLED, L"Enhanced Session", NULL },
+        };
+        ViewerPaletteRootRow rows[16];
+        const ViewerChromeMenuItem *choices[4];
+        const wchar_t *note = NULL;
+        int count = (int)viewer_palette_root(NULL, 0, loose, (UINT)ARRAYSIZE(loose), rows, 16);
+        CHECK(count == 5);
+        CHECK(!rows[0].group && rows[0].item->id == 1 && !rows[1].group && rows[1].item->id == 2);
+        CHECK(rows[2].group && !wcscmp(rows[2].group, L"G") && rows[2].note && !wcscmp(rows[2].note, L"Why"));
+        CHECK(rows[2].item->id == 4 && (rows[2].flags & VIEWER_MENU_ENABLED) && !(rows[2].flags & VIEWER_MENU_CHECKED));
+        CHECK(!rows[3].group && rows[3].item->id == 6);
+        CHECK(rows[4].group && !wcscmp(rows[4].group, L"H") && !rows[4].note);
+        CHECK(viewer_palette_group(loose, (UINT)ARRAYSIZE(loose), L"G", choices, 4, &note) == 2 && choices[1]->id == 5);
+        CHECK(viewer_palette_group(loose, (UINT)ARRAYSIZE(loose), L"G", choices, 1, NULL) == 1);
+        CHECK(viewer_palette_group(loose, (UINT)ARRAYSIZE(loose), L"G", NULL, 0, NULL) == 2);
+        CHECK(viewer_palette_group(loose, (UINT)ARRAYSIZE(loose), NULL, choices, 4, &note) == 0 && !note);
+        count = (int)viewer_palette_root(NULL, 0, rdp, (UINT)ARRAYSIZE(rdp), rows, 16);
+        CHECK(count == 1 && !wcscmp(rows[0].prefix, L"View") && (rows[0].flags & VIEWER_MENU_TOGGLE));
+    }
+
+    puts("PASS viewer menus: Power/View items, order, separators, item kinds, enablement, checks, radio modes, guest-type gating, mode switching, palette root and flows");
     return 0;
 }

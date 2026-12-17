@@ -3258,7 +3258,7 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
     app_logo_attach(d->hwnd);
     DwmSetWindowAttribute(d->hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_caption, sizeof(dark_caption));
     if (winui) {
-        ViewerChromeConfig chrome = { TRUE, TRUE, WM_IDD_TAKE_CONTROL, idd_chrome_menu_items, d };
+        ViewerChromeConfig chrome = { TRUE, TRUE, WM_IDD_TAKE_CONTROL, idd_chrome_menu_items, d, d->vm_name };
         d->chrome = viewer_chrome_create(d->hwnd, &chrome);
     }
     if (!d->chrome) ui_log(L"IDD: The WinUI viewer toolbar could not be created.");
@@ -3669,6 +3669,7 @@ static void idd_menu_item(ViewerChromeMenuItem *items, UINT *count, UINT id, con
     if (*count >= IDD_MENU_CAPACITY) return;
     items[*count].id = id;
     items[*count].text = text;
+    items[*count].group = NULL;
     items[*count].flags = kind | (enabled ? VIEWER_MENU_ENABLED : 0) | (checked ? VIEWER_MENU_CHECKED : 0);
     (*count)++;
 }
@@ -3699,7 +3700,7 @@ static UINT idd_menu_items(VmDisplayIdd *d, UINT which, ViewerChromeMenuItem *it
         return count;
     }
     {
-        UINT current = idd_current_mode_command(d);
+        UINT current = idd_current_mode_command(d), first = count, i;
         idd_menu_item(items, &count, IDM_MODE_RESIZE_GUEST, L"Resize Display to Window", VIEWER_MENU_RADIO,
                       idd_mode_command_available(d, IDM_MODE_RESIZE_GUEST), current == IDM_MODE_RESIZE_GUEST);
         idd_menu_item(items, &count, IDM_MODE_RESIZE_WINDOW, L"Resize Window to Display", VIEWER_MENU_RADIO,
@@ -3712,6 +3713,10 @@ static UINT idd_menu_items(VmDisplayIdd *d, UINT which, ViewerChromeMenuItem *it
             idd_menu_item(items, &count, IDM_RESIZE_HINT,
                           L"Resizing modes need the AppSandbox display driver in the guest",
                           VIEWER_MENU_COMMAND, FALSE, FALSE);
+        /* The palette shows the mode radios as one "View: Display Sizing…" flow, with the
+           disabled hint as that flow's note. */
+        for (i = first; i < count; ++i)
+            if (items[i].id != IDM_SCALE_TO_FIT) items[i].group = L"Display Sizing";
     }
     idd_menu_separator(items, &count);
     idd_menu_item(items, &count, IDM_FULLSCREEN, L"Fullscreen", VIEWER_MENU_TOGGLE,

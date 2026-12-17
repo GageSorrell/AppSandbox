@@ -5,8 +5,11 @@
 #include <errno.h>
 #include <dwmapi.h>
 #include <shellscalingapi.h>
+#include <stdio.h>
 #include "../transport/asb_private_display.h"
+#include "display_settings.h"
 
+#pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "wtsapi32.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "shcore.lib")
@@ -354,6 +357,16 @@ static DWORD maintain_displays(void)
     return result;
 }
 
+/* The agent applies the host's DPI scale again after a topology change, because a new
+   output starts at its recommended scale. The event exists only while the agent runs. */
+static void notify_display_changed(void)
+{
+    HANDLE changed = OpenEventW(EVENT_MODIFY_STATE, FALSE, ASB_DISPLAY_CHANGED_EVENT);
+    if (!changed) return;
+    SetEvent(changed);
+    CloseHandle(changed);
+}
+
 static DWORD WINAPI display_worker(LPVOID parameter)
 {
     HWND window = (HWND)parameter;
@@ -376,6 +389,7 @@ static DWORD WINAPI display_worker(LPVOID parameter)
             return result;
         }
         rescue_private_windows();
+        notify_display_changed();
     }
     return 0;
 }
@@ -458,10 +472,185 @@ done:
     return (int)result;
 }
 
+/* ---- Per-user DPI scale of the AppSandbox outputs (--set-scale) ------------------ */
+
+/* Windows' scale steps in percent. The DPI device-info types below address them relative
+   to the output's recommended step. */
+static const UINT32 k_scale_steps[] = {100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500};
+
+/* Relative steps of one source. minimum is minus the index of the recommended step. */
+typedef struct ScaleSteps { INT32 minimum, current, maximum; } ScaleSteps;
+
+/* DisplayConfigGetDeviceInfo type -3 (GET_DPI_SCALE) and DisplayConfigSetDeviceInfo type -4
+   (SET_DPI_SCALE) are undocumented, but Settings has used them unchanged since Windows 10.
+   Both address a source, and SET writes the calling user's per-monitor setting. Every
+   dependency on them is in this function: with set non-NULL it first sets that relative
+   step, then it reads the steps back. */
+static LONG source_dpi_scale(const DISPLAYCONFIG_PATH_INFO *path, const INT32 *set, ScaleSteps *steps)
+{
+    struct { DISPLAYCONFIG_DEVICE_INFO_HEADER header; INT32 relative; } request;
+    struct { DISPLAYCONFIG_DEVICE_INFO_HEADER header; INT32 minimum, current, maximum; } reply;
+    LONG result;
+    if (set) {
+        ZeroMemory(&request, sizeof(request));
+        request.header.type = (DISPLAYCONFIG_DEVICE_INFO_TYPE)-4;
+        request.header.size = sizeof(request);
+        request.header.adapterId = path->sourceInfo.adapterId;
+        request.header.id = path->sourceInfo.id;
+        request.relative = *set;
+        result = DisplayConfigSetDeviceInfo(&request.header);
+        if (result != ERROR_SUCCESS) return result;
+    }
+    ZeroMemory(&reply, sizeof(reply));
+    reply.header.type = (DISPLAYCONFIG_DEVICE_INFO_TYPE)-3;
+    reply.header.size = sizeof(reply);
+    reply.header.adapterId = path->sourceInfo.adapterId;
+    reply.header.id = path->sourceInfo.id;
+    result = DisplayConfigGetDeviceInfo(&reply.header);
+    if (result != ERROR_SUCCESS) return result;
+    /* Windows keeps the range inside the steps above. Anything else means the layout of
+       these types changed. */
+    if (reply.minimum > 0 || -reply.minimum >= (INT32)ARRAYSIZE(k_scale_steps) ||
+        reply.maximum < 0 || reply.maximum - reply.minimum >= (INT32)ARRAYSIZE(k_scale_steps) ||
+        reply.current < reply.minimum || reply.current > reply.maximum)
+        return ERROR_INVALID_DATA;
+    steps->minimum = reply.minimum;
+    steps->current = reply.current;
+    steps->maximum = reply.maximum;
+    return ERROR_SUCCESS;
+}
+
+static UINT32 scale_percent(const ScaleSteps *steps, INT32 relative)
+{
+    return k_scale_steps[relative - steps->minimum];
+}
+
+static UINT32 scale_distance(UINT32 a, UINT32 b) { return a > b ? a - b : b - a; }
+
+/* The supported relative step nearest to percent, the lower one on a tie. A percent of 0
+   means the recommended step. */
+static INT32 scale_relative(const ScaleSteps *steps, UINT32 percent)
+{
+    if (!percent) return 0;
+    INT32 best = steps->minimum;
+    for (INT32 relative = steps->minimum + 1; relative <= steps->maximum; ++relative)
+        if (scale_distance(scale_percent(steps, relative), percent) <
+            scale_distance(scale_percent(steps, best), percent))
+            best = relative;
+    return best;
+}
+
+/* Sets every active AppSandbox output to the step nearest to percent. *applied is the
+   resulting scale of the desktop output, or of the first output if there is no desktop. */
+static LONG set_scale_steps(UINT32 percent, UINT32 *applied)
+{
+    DISPLAYCONFIG_PATH_INFO *paths = NULL;
+    DISPLAYCONFIG_MODE_INFO *modes = NULL;
+    UINT32 path_count = 0, mode_count = 0, found = 0;
+    LONG result = ERROR_INSUFFICIENT_BUFFER;
+    *applied = 0;
+    for (int attempt = 0; attempt < 3 && result == ERROR_INSUFFICIENT_BUFFER; attempt++) {
+        free(paths);
+        free(modes);
+        paths = NULL;
+        modes = NULL;
+        result = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count);
+        if (result != ERROR_SUCCESS) break;
+        paths = calloc(path_count ? path_count : 1, sizeof(*paths));
+        modes = calloc(mode_count ? mode_count : 1, sizeof(*modes));
+        if (!paths || !modes) {
+            result = ERROR_NOT_ENOUGH_MEMORY;
+            break;
+        }
+        result = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths,
+                                    &mode_count, modes, NULL);
+    }
+    for (UINT32 i = 0; result == ERROR_SUCCESS && i < path_count; i++) {
+        UINT32 role = appsandbox_display_role(&paths[i]);
+        ScaleSteps steps;
+        if (!role || !(paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE)) continue;
+        result = source_dpi_scale(&paths[i], NULL, &steps);
+        if (result == ERROR_SUCCESS) {
+            INT32 relative = scale_relative(&steps, percent);
+            /* Setting an unchanged step still broadcasts a DPI change, so skip it. */
+            if (relative != steps.current) result = source_dpi_scale(&paths[i], &relative, &steps);
+        }
+        if (result != ERROR_SUCCESS) break;
+        if (!found++ || role == ASB_DISPLAY_DESKTOP) *applied = scale_percent(&steps, steps.current);
+    }
+    if (result == ERROR_SUCCESS && !found) result = ERROR_NOT_FOUND;
+    free(modes);
+    free(paths);
+    return result;
+}
+
+/* Custom scaling is the session-wide LogPixels value, which Windows reads at sign-in.
+   *signout is set while the session does not show the requested state yet. */
+static LONG set_custom_scale(UINT32 percent, BOOL custom, BOOL *signout)
+{
+    static const wchar_t log_pixels[] = L"LogPixels", win8[] = L"Win8DpiScaling";
+    HKEY key;
+    DWORD pixels = 0, scaling = 0, size = sizeof(pixels);
+    LONG result = RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", 0,
+                                KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
+    *signout = FALSE;
+    if (result != ERROR_SUCCESS) return result;
+    BOOL had_pixels = RegQueryValueExW(key, log_pixels, NULL, NULL, (BYTE *)&pixels, &size) == ERROR_SUCCESS;
+    size = sizeof(scaling);
+    BOOL had_scaling = RegQueryValueExW(key, win8, NULL, NULL, (BYTE *)&scaling, &size) == ERROR_SUCCESS;
+    if (custom) {
+        DWORD wanted = (DWORD)MulDiv((int)percent, 96, 100), one = 1;
+        result = RegSetValueExW(key, log_pixels, 0, REG_DWORD, (const BYTE *)&wanted, sizeof(wanted));
+        if (result == ERROR_SUCCESS)
+            result = RegSetValueExW(key, win8, 0, REG_DWORD, (const BYTE *)&one, sizeof(one));
+        /* Applied again after sign-in, the values match and the session already uses them. */
+        *signout = !had_pixels || pixels != wanted || !had_scaling || scaling != 1 ||
+                   GetDpiForSystem() != wanted;
+    } else {
+        if (had_pixels) result = RegDeleteValueW(key, log_pixels);
+        if (result == ERROR_SUCCESS && had_scaling) result = RegDeleteValueW(key, win8);
+        /* LogPixels set the session's DPI at sign-in, so it stays until the next sign-in. */
+        *signout = had_pixels;
+    }
+    RegCloseKey(key);
+    return result;
+}
+
+/* Runs as the signed-in user: the agent starts it with WTSQueryUserToken. It prints one
+   line, which the agent forwards to the host. */
+static int set_scale_main(UINT32 percent, BOOL custom)
+{
+    UINT32 applied = 0;
+    BOOL signout = FALSE;
+    /* GetDpiForSystem reports the session's DPI only to a DPI-aware thread. */
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    LONG result = set_custom_scale(percent, custom, &signout);
+    /* Custom scaling replaces the per-monitor steps, so it leaves them alone. */
+    if (result == ERROR_SUCCESS && !custom) result = set_scale_steps(percent, &applied);
+    if (result != ERROR_SUCCESS) printf("display_scale:error:%ld\n", result);
+    else if (signout) printf("display_scale:signout\n");
+    else printf("display_scale:applied:%u\n", custom ? percent : applied);
+    fflush(stdout);
+    return (int)result;
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     HANDLE stop_event = NULL;
     HANDLE parent = NULL;
+    /* --set-scale <percent> [--custom]: percent is 0 (the guest's own setting) or
+       ASB_DISPLAY_SCALE_MIN..MAX. --custom needs a percent. */
+    if (argc >= 3 && !wcscmp(argv[1], L"--set-scale")) {
+        wchar_t *end;
+        BOOL custom = argc == 4 && !wcscmp(argv[3], L"--custom");
+        errno = 0;
+        unsigned long percent = wcstoul(argv[2], &end, 10);
+        if ((argc != 3 && !custom) || errno || end == argv[2] || *end ||
+            (percent && (percent < ASB_DISPLAY_SCALE_MIN || percent > ASB_DISPLAY_SCALE_MAX)) ||
+            (custom && !percent))
+            return ERROR_INVALID_PARAMETER;
+        return set_scale_main((UINT32)percent, custom);
+    }
     if (argc != 1) {
         if (argc != 3 || wcscmp(argv[1], L"--stop-event")) return ERROR_INVALID_PARAMETER;
         wchar_t *end;

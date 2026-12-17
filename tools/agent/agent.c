@@ -9,7 +9,8 @@
  * when the host sends gpu_query_response with share metadata.
  *
  * Supports: ping, shutdown, restart, gpu_copy, gpu_query_response,
- *           gpu_none, idd_connect, set_ip, guest_update.
+ *           gpu_none, idd_connect, set_ip, guest_update,
+ *           display_scale[_custom]:<n>.
  *
  * Usage:
  *   appsandbox-agent.exe --install            Install or update and start the service
@@ -25,8 +26,11 @@
 #include <cfgmgr32.h>
 #include <wtsapi32.h>
 #include <userenv.h>
+#include <dbt.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdarg.h>
+#include <errno.h>
 #include "p9copy.h"
 #include "guest_update.h"
 #include "gl_vk_provision.h"
@@ -2148,6 +2152,279 @@ static DWORD set_display_monitor_enabled(BOOL enabled)
     return (DWORD)result;
 }
 
+/* ---- Display scaling: per-user DPI of the AppSandbox outputs ---- */
+
+/* The host picks the guest's DPI scale with display_scale:<n> or display_scale_custom:<n>,
+   where n is 0 (the guest's own setting) or a percentage. DPI is a per-user setting, so
+   appsandbox-displays.exe --set-scale runs under the console user's token. The value is
+   kept under ProgramData and applied again on logon, on unlock and after display topology
+   changes. Each result goes to the host untagged:
+     display_scale:applied:<pct>  display_scale:signout  display_scale:error:<code>
+     display_scale:pending        (nobody is signed in: it is applied at logon) */
+#define SCALE_SETTLE_MS 750
+#define SCALE_HELPER_TIMEOUT_MS 15000
+
+static const GUID GUID_MONITOR_INTERFACE =
+    {0xe6f07b5f, 0xee97, 0x4a90, {0xb0, 0x76, 0x33, 0xf5, 0x7b, 0xf4, 0xea, 0xa7}};
+
+static SRWLOCK g_scale_lock = SRWLOCK_INIT;
+static UINT g_scale_percent;    /* 0 = the guest's own setting */
+static BOOL g_scale_custom;
+static BOOL g_scale_requested;  /* a host request that is not applied yet */
+static HANDLE g_scale_wake;     /* auto-reset: apply the kept value */
+static HANDLE g_scale_changed;  /* ASB_DISPLAY_CHANGED_EVENT, signaled by the display watcher */
+static HANDLE g_scale_thread;
+static HDEVNOTIFY g_scale_devices;
+
+static BOOL scale_valid(unsigned long percent, BOOL custom)
+{
+    return percent ? percent >= ASB_DISPLAY_SCALE_MIN && percent <= ASB_DISPLAY_SCALE_MAX : !custom;
+}
+
+static BOOL scale_path(wchar_t *path, BOOL directory)
+{
+    wchar_t base[MAX_PATH];
+    DWORD length = GetEnvironmentVariableW(L"ProgramData", base, MAX_PATH);
+    if (!length || length >= MAX_PATH) wcscpy_s(base, MAX_PATH, L"C:\\ProgramData");
+    return swprintf_s(path, MAX_PATH, directory ? L"%s\\AppSandbox" :
+                      L"%s\\AppSandbox\\display_scale.cfg", base) > 0;
+}
+
+static void scale_load(void)
+{
+    wchar_t path[MAX_PATH];
+    FILE *f = NULL;
+    unsigned int percent = 0;
+    int custom = 0;
+    if (!scale_path(path, FALSE) || _wfopen_s(&f, path, L"r") || !f) return;
+    if (fscanf_s(f, "percent=%u custom=%d", &percent, &custom) == 2 &&
+        (custom == 0 || custom == 1) && scale_valid(percent, custom)) {
+        g_scale_percent = percent;
+        g_scale_custom = custom;
+    }
+    fclose(f);
+}
+
+/* Caller holds g_scale_lock. */
+static DWORD scale_save(void)
+{
+    wchar_t path[MAX_PATH], temporary[MAX_PATH + 4];
+    FILE *f = NULL;
+    DWORD result = ERROR_SUCCESS;
+    if (!scale_path(path, TRUE)) return ERROR_FILENAME_EXCED_RANGE;
+    if (!CreateDirectoryW(path, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return GetLastError();
+    if (!scale_path(path, FALSE) || swprintf_s(temporary, ARRAYSIZE(temporary), L"%s.tmp", path) < 0)
+        return ERROR_FILENAME_EXCED_RANGE;
+    if (_wfopen_s(&f, temporary, L"w") || !f) return ERROR_OPEN_FAILED;
+    if (fprintf(f, "percent=%u\ncustom=%d\n", g_scale_percent, g_scale_custom ? 1 : 0) < 0)
+        result = ERROR_WRITE_FAULT;
+    if (fclose(f) && result == ERROR_SUCCESS) result = ERROR_WRITE_FAULT;
+    if (result == ERROR_SUCCESS && !MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        result = GetLastError();
+    if (result != ERROR_SUCCESS) DeleteFileW(temporary);
+    return result;
+}
+
+static void scale_notify(const char *line)
+{
+    agent_log("Display scale: %s", line);
+    if (g_client_sock) send_line(g_client_sock, line);
+}
+
+/* Runs appsandbox-displays.exe --set-scale as the console user and forwards its result
+   line. Only the pipe that carries its output is inherited. Returns FALSE, and sends
+   nothing, when nobody is signed in. */
+static BOOL scale_apply(UINT percent, BOOL custom)
+{
+    wchar_t exe[MAX_PATH], cmd[MAX_PATH + 64];
+    HANDLE token = NULL, read_end = NULL, write_end = NULL;
+    SIZE_T attr_size = 0;
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = NULL;
+    LPVOID env = NULL;
+    STARTUPINFOEXW si;
+    PROCESS_INFORMATION pi = {0};
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    DWORD session = WTSGetActiveConsoleSessionId(), error = ERROR_SUCCESS, exit_code = 0, length = 0;
+    char output[128], line[160];
+    BOOL signed_in = TRUE;
+
+    if (!display_helper_path(exe, ARRAYSIZE(exe))) {
+        error = ERROR_NOT_SUPPORTED;
+        goto done;
+    }
+    if (session == 0xFFFFFFFF || session == 0 || !WTSQueryUserToken(session, &token)) {
+        error = session == 0xFFFFFFFF || session == 0 ? ERROR_NO_TOKEN : GetLastError();
+        token = NULL;
+        signed_in = !(error == ERROR_NO_TOKEN || error == ERROR_FILE_NOT_FOUND ||
+                      error == ERROR_CTX_WINSTATION_NOT_FOUND);
+        if (!signed_in) return FALSE;
+        goto done;
+    }
+    swprintf_s(cmd, ARRAYSIZE(cmd), L"\"%s\" --set-scale %u%s", exe, percent, custom ? L" --custom" : L"");
+    if (!CreatePipe(&read_end, &write_end, &sa, 0)) {
+        error = GetLastError();
+        goto done;
+    }
+    SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0);
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
+    attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), 0, attr_size);
+    if (!attrs || !InitializeProcThreadAttributeList(attrs, 1, 0, &attr_size)) {
+        error = attrs ? GetLastError() : ERROR_NOT_ENOUGH_MEMORY;
+        if (attrs) HeapFree(GetProcessHeap(), 0, attrs);
+        attrs = NULL;
+        goto done;
+    }
+    if (!UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &write_end,
+                                   sizeof(write_end), NULL, NULL)) {
+        error = GetLastError();
+        goto done;
+    }
+    if (!CreateEnvironmentBlock(&env, token, FALSE)) env = NULL;
+    ZeroMemory(&si, sizeof(si));
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.lpDesktop = L"WinSta0\\Default";
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdOutput = write_end;
+    si.StartupInfo.hStdError = write_end;
+    si.lpAttributeList = attrs;
+    if (!CreateProcessAsUserW(token, exe, cmd, NULL, NULL, TRUE,
+                              EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW |
+                              (env ? CREATE_UNICODE_ENVIRONMENT : 0),
+                              env, NULL, &si.StartupInfo, &pi)) {
+        error = GetLastError();
+        goto done;
+    }
+    CloseHandle(write_end);   /* the read reaches EOF when the helper exits */
+    write_end = NULL;
+    {
+        HANDLE waits[] = {pi.hProcess, g_stop_event};
+        if (WaitForMultipleObjects(ARRAYSIZE(waits), waits, FALSE, SCALE_HELPER_TIMEOUT_MS) != WAIT_OBJECT_0) {
+            TerminateProcess(pi.hProcess, WAIT_TIMEOUT);
+            WaitForSingleObject(pi.hProcess, 3000);
+        }
+    }
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    /* The helper has exited, and its one short line fits in the pipe's buffer. */
+    for (DWORD got = 0; length < sizeof(output) - 1 &&
+         ReadFile(read_end, output + length, sizeof(output) - 1 - length, &got, NULL) && got; )
+        length += got;
+    output[length] = 0;
+    output[strcspn(output, "\r\n")] = 0;
+    if (strncmp(output, "display_scale:", 14) || !output[14]) error = exit_code ? exit_code : ERROR_INVALID_DATA;
+done:
+    if (error == ERROR_SUCCESS) {
+        scale_notify(output);
+    } else {
+        sprintf_s(line, sizeof(line), "display_scale:error:%lu", error);
+        scale_notify(line);
+    }
+    if (pi.hProcess) CloseHandle(pi.hProcess);
+    if (pi.hThread) CloseHandle(pi.hThread);
+    if (read_end) CloseHandle(read_end);
+    if (write_end) CloseHandle(write_end);
+    if (attrs) { DeleteProcThreadAttributeList(attrs); HeapFree(GetProcessHeap(), 0, attrs); }
+    if (env) DestroyEnvironmentBlock(env);
+    if (token) CloseHandle(token);
+    return signed_in;
+}
+
+static DWORD WINAPI scale_thread(LPVOID param)
+{
+    HANDLE events[] = {g_stop_event, g_scale_wake, g_scale_changed};
+    DWORD count = g_scale_changed ? 3 : 2;
+    (void)param;
+    for (;;) {
+        DWORD wait = WaitForMultipleObjects(count, events, FALSE, INFINITE);
+        if (wait == WAIT_FAILED || wait == WAIT_OBJECT_0) break;
+        /* Topology changes come in bursts, and the shell is still starting after a logon. */
+        do {
+            if (WaitForSingleObject(g_stop_event, SCALE_SETTLE_MS) == WAIT_OBJECT_0) return 0;
+        } while (WaitForMultipleObjects(count - 1, events + 1, FALSE, 0) < WAIT_OBJECT_0 + count - 1);
+
+        AcquireSRWLockExclusive(&g_scale_lock);
+        UINT percent = g_scale_percent;
+        BOOL custom = g_scale_custom, requested = g_scale_requested;
+        g_scale_requested = FALSE;
+        ReleaseSRWLockExclusive(&g_scale_lock);
+        /* The guest's own setting is applied once, when the host asks for it. After that
+           the guest user may change the scale in Settings, so it is not forced again. */
+        if (!percent && !requested) continue;
+        if (!scale_apply(percent, custom) && requested) {
+            scale_notify("display_scale:pending");
+            AcquireSRWLockExclusive(&g_scale_lock);
+            g_scale_requested = TRUE;
+            ReleaseSRWLockExclusive(&g_scale_lock);
+        }
+    }
+    return 0;
+}
+
+/* Logon, unlock, a new monitor or a topology pass of the display watcher. */
+static void scale_reapply(void)
+{
+    if (g_scale_wake) SetEvent(g_scale_wake);
+}
+
+static DWORD scale_request(const char *text, BOOL custom)
+{
+    wchar_t exe[MAX_PATH];
+    char *end;
+    if (*text < '0' || *text > '9') return ERROR_INVALID_PARAMETER;
+    errno = 0;
+    unsigned long percent = strtoul(text, &end, 10);
+    if (errno || *end) return ERROR_INVALID_PARAMETER;
+    if (!percent) custom = FALSE;   /* 0 also leaves custom scaling */
+    if (!scale_valid(percent, custom)) return ERROR_INVALID_PARAMETER;
+    if (!g_scale_wake || !display_helper_path(exe, ARRAYSIZE(exe))) return ERROR_NOT_SUPPORTED;
+    AcquireSRWLockExclusive(&g_scale_lock);
+    g_scale_percent = (UINT)percent;
+    g_scale_custom = custom;
+    g_scale_requested = TRUE;
+    DWORD saved = scale_save();
+    ReleaseSRWLockExclusive(&g_scale_lock);
+    if (saved != ERROR_SUCCESS) {
+        agent_log("Display scale: saving %lu failed (%lu).", percent, saved);
+        agent_log_to_host("Display scale is not kept across restarts (error %lu).", saved);
+    }
+    SetEvent(g_scale_wake);
+    return ERROR_SUCCESS;
+}
+
+static void start_scale_worker(void)
+{
+    DEV_BROADCAST_DEVICEINTERFACE_W filter = {0};
+    scale_load();
+    g_scale_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    g_scale_changed = CreateEventW(NULL, FALSE, FALSE, ASB_DISPLAY_CHANGED_EVENT);
+    if (!g_scale_changed) agent_log("Display scale: topology event failed (%lu).", GetLastError());
+    if (!g_scale_wake) return;
+    g_scale_thread = CreateThread(NULL, 0, scale_thread, NULL, 0, NULL);
+    if (!g_scale_thread) {
+        CloseHandle(g_scale_wake);
+        g_scale_wake = NULL;
+        return;
+    }
+    filter.dbcc_size = sizeof(filter);
+    filter.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+    filter.dbcc_classguid = GUID_MONITOR_INTERFACE;
+    g_scale_devices = RegisterDeviceNotificationW((HANDLE)g_status_handle, &filter,
+                                                  DEVICE_NOTIFY_SERVICE_HANDLE);
+    /* The service starts inside a session after an update, too. */
+    if (g_scale_percent) SetEvent(g_scale_wake);
+}
+
+/* After g_stop_event is set. */
+static void stop_scale_worker(void)
+{
+    if (g_scale_devices) UnregisterDeviceNotification(g_scale_devices);
+    g_scale_devices = NULL;
+    if (g_scale_thread) {
+        WaitForSingleObject(g_scale_thread, 5000);
+        CloseHandle(g_scale_thread);
+        g_scale_thread = NULL;
+    }
+}
+
 /* ---- IDD connect: respawn helpers in console session ---- */
 
 /* Send a response, prepending the sequence tag if present */
@@ -2302,6 +2579,11 @@ static void handle_client(AsbConn *client)
     /* Report IDD driver status to host (force: always send on connect so a reconnect re-syncs) */
     report_idd_status(client, 1);
     report_display_monitor(client);
+    {
+        wchar_t helper[MAX_PATH];
+        send_line(client, g_scale_wake && display_helper_path(helper, ARRAYSIZE(helper)) ?
+                  "display_scale:supported" : "display_scale:unsupported");
+    }
     send_line(client, g_send_sas ? "sas:supported" : "sas:unsupported");
     report_guest_package(client);
 
@@ -2533,6 +2815,16 @@ static void handle_client(AsbConn *client)
                  !strcmp(cmd, ASB_DESKTOP_INFO_ENABLED)) {
             int accepted = asb_desktop_info_receive(&g_desktop_info, cmd);
             if (tag[0]) REPLY(accepted ? "ok" : "error:desktop_info");
+        }
+        else if (!strncmp(cmd, "display_scale:", 14) || !strncmp(cmd, "display_scale_custom:", 21)) {
+            BOOL custom = cmd[13] == '_';
+            DWORD result = scale_request(cmd + (custom ? 21 : 14), custom);
+            if (result == ERROR_SUCCESS) REPLY("ok");
+            else {
+                char response[64];
+                sprintf_s(response, sizeof(response), "error:display_scale:%lu", result);
+                REPLY(response);
+            }
         }
         else if (!strcmp(cmd, "display_monitor:0") || !strcmp(cmd, "display_monitor:1")) {
             DWORD result = set_display_monitor_enabled(cmd[16] == '1');
@@ -2945,7 +3237,13 @@ static DWORD WINAPI service_ctrl_ex(DWORD ctrl, DWORD event_type, LPVOID event_d
             kill_clipboard_reader();
             if (sid != 0xFFFFFFFF)
                 spawn_clipboard_reader_in_session(sid);
+            scale_reapply();
         }
+        return NO_ERROR;
+    }
+
+    if (ctrl == SERVICE_CONTROL_DEVICEEVENT) {
+        if (event_type == DBT_DEVICEARRIVAL) scale_reapply();
         return NO_ERROR;
     }
 
@@ -2981,6 +3279,10 @@ static void WINAPI service_main(DWORD argc, LPSTR *argv)
     if (g_sas_module) g_send_sas = (void (WINAPI *)(BOOL))GetProcAddress(g_sas_module, "SendSAS");
     disable_hyperv_adapter();
 
+    /* Host-chosen DPI scale: applies the kept value, then follows logon and topology.
+       Before the listener, so the first connection announces support. */
+    start_scale_worker();
+
     /* Start listener on a worker thread */
     thread = CreateThread(NULL, 0, listener_thread, NULL, 0, NULL);
 
@@ -3011,6 +3313,7 @@ static void WINAPI service_main(DWORD argc, LPSTR *argv)
     WaitForSingleObject(g_stop_event, INFINITE);
 
     stop_display_monitor();
+    stop_scale_worker();
 
     /* Clean up */
     agent_log("Stop event signaled, cleaning up...");
