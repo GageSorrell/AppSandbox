@@ -10,6 +10,7 @@
     "build": "tsc -p ./Script/Build/tsconfig.json && node ./Script/Build/Distribution/index.js",
     "build-all": "tsc -p ./Script/Build/tsconfig.json && node ./Script/Build/Distribution/index.js --all",
     "install-dependencies": "tsc -p ./Script/InstallDependencies/tsconfig.json && node ./Script/InstallDependencies/Distribution/index.js",
+    "install-deps": "npm run install-dependencies",
     "update-installation": "tsc -p ./Script/UpdateInstallation/tsconfig.json && node ./Script/UpdateInstallation/Distribution/index.js",
     "update": "npm run update-installation"
   },
