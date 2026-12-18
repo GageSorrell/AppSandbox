@@ -82,8 +82,9 @@ HRESULT asb_winui_thread_start(void)
         if (!Application::Current())
             application = make<IslandApplication>().as<Application>();
         xaml = WindowsXamlManager::InitializeForCurrentThread();
-        if (application)
-            application.Resources().MergedDictionaries().Append(XamlControlsResources());
+        // Application is process-wide, but its resource dictionary belongs to the current UI
+        // thread. Load the control templates on the main and viewer threads alike.
+        Application::Current().Resources().MergedDictionaries().Append(XamlControlsResources());
         return S_OK;
     } catch (...) {
         const HRESULT error = to_hresult();
